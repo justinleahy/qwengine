@@ -45,6 +45,7 @@ constexpr int32_t kDraftPositionOffset = 2;
 StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_diagnostics,
                        bool dflash)
     : rt_(rt),
+      slot_(rt.active_slot()),
       use_graphs_(use_graphs),
       mtp_(mtp),
       dflash_(dflash),
@@ -87,7 +88,14 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     set_sampling(k::SamplingConfig{});
 }
 
+void StepRunner::require_slot() const {
+    if (rt_.active_slot() != slot_) {
+        throw std::logic_error("StepRunner used while a different runtime slot is active");
+    }
+}
+
 void StepRunner::set_sampling(const k::SamplingConfig& config) {
+    require_slot();
     raw_greedy_ = !(config.temperature > 0.0f) && config.presence_penalty == 0.0f &&
                   config.frequency_penalty == 0.0f;
     k::SamplingConfig c = config;
@@ -106,6 +114,7 @@ void StepRunner::reset_graphs() {
 }
 
 void StepRunner::warmup_graphs() {
+    require_slot();
     if (!use_graphs_) return;
     cudaStream_t s = rt_.stream();
     const bool saved_raw_greedy = raw_greedy_;
@@ -307,6 +316,7 @@ StepResult StepRunner::finish(double seconds, bool draft) {
 }
 
 StepResult StepRunner::first_token(int32_t length) {
+    require_slot();
     const int32_t rows = rt_.last_rows();
     if (rows <= 0) throw std::logic_error("first_token: no prefill rows");
     cudaStream_t s = rt_.stream();
@@ -347,6 +357,7 @@ StepResult StepRunner::first_token(int32_t length) {
 }
 
 StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, bool mtp_drafts) {
+    require_slot();
     const int32_t k = int32_t(drafts.size());
     const int32_t T = k + 1;
     if (T > dims::kMaxGraphWidth) throw std::invalid_argument("step: too many drafts");

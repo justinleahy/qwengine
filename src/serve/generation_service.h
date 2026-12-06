@@ -1,5 +1,5 @@
 // Modified for qwengine from cinference:src/serve/generation_service.h @ 383e5db. See NOTICE.
-// qwengine changes: single-engine FIFO (1 active + max_pending queued), no media/context cache.
+// qwengine changes: single-engine FIFO (parallel active + max_pending queued), no media/context cache.
 #pragma once
 
 // Product-side adapter from one protocol-neutral generation request to the public Engine. Wire
@@ -105,7 +105,7 @@ public:
         return engine_->sampling_defaults();
     }
 
-    // Admission: at most 1 active + engine max_pending_requests queued; beyond that 429.
+    // Admission: parallel active slots + engine max_pending_requests queued; beyond that 429.
     [[nodiscard]] PreparedRequest prepare(const GenerationRequest& req,
                                           GenerationConsumerMode consumer_mode,
                                           qwengine::GenerationObservationOptions observation = {},

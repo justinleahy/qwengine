@@ -112,6 +112,8 @@ Disable thinking with `--no-thinking` or `--reasoning-effort off`. Supported Qwe
   --ctx 262144
 ```
 
+Add `--parallel N` (1–16) to serve up to N requests at once. `--ctx` is the total context, split evenly across the N slots (each slot needs at least 4,096 tokens). Each slot keeps its own sequence state, CUDA graphs and prefix snapshots, and requests go to the idle slot with the longest matching prompt prefix. Slots take turns on the GPU after every decode step and prefill chunk, so concurrent streams interleave instead of queueing; total decode throughput stays at single-stream levels.
+
 Exposes:
 - `GET /health`
 - `GET /v1/models`
