@@ -530,11 +530,12 @@ std::string ModelRuntime::summary() const {
     o << std::fixed << std::setprecision(2)
       << "dense " << double(weights_.dense_vram_bytes()) / kGiB << " GiB, "
       << "NVFP4 experts " << double(weights_.experts_vram_bytes()) / kGiB << " GiB, "
-      << "state " << double(cur().state->bytes()) / kGiB << " GiB, "
+      << "state " << double(state_bytes_total()) / kGiB << " GiB"
+      << (slots_.size() > 1 ? " (all slots)" : "") << ", "
       << "workspace " << double(workspace_->bytes()) / kGiB << " GiB, "
       << "PLE " << (ple_in_vram() ? "vram " : "mmap ")
       << double(ple_store_->table_bytes()) / kGiB << " GiB, "
-      << "ctx " << options_.max_context << ", chunk " << options_.prefill_chunk << ", kv "
+      << "ctx " << options_.max_context << (slots_.size() > 1 ? "/slot" : "") << ", chunk " << options_.prefill_chunk << ", kv "
       << (options_.kv == kernels::QsaKvFormat::K8V4   ? "k8v4"
           : options_.kv == kernels::QsaKvFormat::K8V8 ? "k8v8"
                                                       : "bf16")
