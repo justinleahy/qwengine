@@ -84,6 +84,11 @@ struct EngineOptions {
     std::uint32_t max_pending_requests = 8;
     // Concurrent sequence slots. max_context is split evenly across them (see slot_context()).
     std::uint32_t parallel             = 1;
+    // Minimum number of decode-ready slots that makes the engine run one batched decode step for
+    // several slots at once: -1 = auto (2 when the speculative backend is None, 4 otherwise),
+    // 0 = off (every slot decodes alone, as before), 2..8 = an explicit minimum. Always clamped to
+    // at most 8 and to at most parallel; ignored (off) with parallel == 1 or backend Mtp.
+    int batch_min                      = -1;
     std::uint32_t pending_timeout_ms   = 30000;
     std::uint32_t prefill_chunk        = 4096;
     KvCacheStorage kv_cache            = KvCacheStorage::K8V8;
@@ -509,6 +514,10 @@ struct RuntimeStats {
     std::uint64_t reused_prompt_tokens    = 0;  // snapshot/KV-reused prompt tokens
     std::uint64_t committed_decode_tokens = 0;
     std::uint64_t decode_steps            = 0;  // verify/decode graph launches
+    // Batched decode (Phase 2): graph launches that decoded several slots at once, and the tokens
+    // those steps produced (one per row, consumed by each row's own slot).
+    std::uint64_t batched_steps  = 0;
+    std::uint64_t batched_tokens = 0;
     double prefill_seconds                = 0.0;
     double decode_seconds                 = 0.0;
     // Speculation: drafted/accepted tokens and rounds per source; accepted per round =

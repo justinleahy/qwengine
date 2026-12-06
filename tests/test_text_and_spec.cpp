@@ -7,6 +7,7 @@
 #include "text/frontend.h"
 #include "text/output_session.h"
 
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -166,6 +167,43 @@ void test_scheduler() {
         }
         serve::validate_engine_options(opts);
         require(opts.parallel == 4 && slot_context(opts) == 16384, "parallel 4 x ctx 65536");
+        require(opts.batch_min == -1, "batch-min defaults to auto");
+    }
+    // CLI: --batch-min must be 0 (off) or 2..8; the default stays -1 (auto).
+    {
+        for (const char* text : {"0", "2", "8"}) {
+            EngineOptions opts;
+            opts.model_dir = "/tmp/fake";
+            std::string flag = "--batch-min";
+            auto val = [&](const char*) { return text; };
+            require(serve::parse_engine_flag(flag, val, opts), "parse --batch-min");
+            serve::validate_engine_options(opts);
+            require(opts.batch_min == std::atoi(text), ("--batch-min " + std::string(text)).c_str());
+        }
+        for (const char* text : {"1", "9", "-2"}) {
+            EngineOptions opts;
+            std::string flag = "--batch-min";
+            auto val = [&](const char*) { return text; };
+            bool threw = false;
+            try { serve::parse_engine_flag(flag, val, opts); } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            require(threw, ("--batch-min " + std::string(text) + " must be rejected").c_str());
+        }
+        EngineOptions bad;
+        bad.model_dir = "/tmp/fake";
+        bad.batch_min = 3;
+        bool threw = false;
+        try { serve::validate_engine_options(bad); } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(!threw, "batch-min 3 validates");
+        bad.batch_min = 1;
+        threw         = false;
+        try { serve::validate_engine_options(bad); } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, "batch-min 1 must fail validation");
     }
     {
         EngineOptions opts;

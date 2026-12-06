@@ -33,4 +33,8 @@ if(TARGET qwengine_engine)
   add_executable(qwengine-profile profile/qwengine_profile.cpp)
   qwengine_internal_includes(qwengine-profile)
   target_link_libraries(qwengine-profile PRIVATE qwengine_model spdlog::spdlog CUDA::cudart)
+
+  add_executable(qwengine-batch-check batch_check/qwengine_batch_check.cpp)
+  qwengine_internal_includes(qwengine-batch-check)
+  target_link_libraries(qwengine-batch-check PRIVATE qwengine_model spdlog::spdlog CUDA::cudart)
 endif()

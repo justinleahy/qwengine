@@ -26,14 +26,23 @@ struct DraftArgs {
     std::int32_t count_tokens    = 1;
 };
 
+// Phase 2 batched decode: `configs` (a DEVICE array [rows] of device SamplingConfig pointers) is
+// non-null only for sample_batched(); each column then reads its config from configs[col].
+// Batched = false compiles that away, leaving the single-sequence and draft paths unchanged.
+template <bool Batched>
 __launch_bounds__(kSamplerBlock) __global__
     void sampling_partial_topk_kernel(const float* logits, const SamplingConfig* cfg_ptr,
                                       std::int32_t token_domain, std::int32_t physical_rows,
                                       std::int32_t num_tiles, SamplingWorkspace workspace,
-                                      DraftArgs draft) {
+                                      DraftArgs draft, const SamplingConfig* const* configs) {
     const int col            = static_cast<int>(blockIdx.y);
     const int tile           = static_cast<int>(blockIdx.x);
-    const SamplingConfig cfg = *cfg_ptr;
+    SamplingConfig cfg;
+    if constexpr (Batched) {
+        cfg = *configs[col];
+    } else {
+        cfg = *cfg_ptr;
+    }
     const bool greedy        = !(cfg.temperature > 0.0f);
     const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
     const int cap            = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
@@ -95,13 +104,19 @@ __launch_bounds__(kSamplerBlock) __global__
     }
 }
 
+template <bool Batched>
 __launch_bounds__(kSamplerGroupBlock) __global__ void sampling_finalize_sample_kernel(
     std::int32_t* out, const SamplingConfig* cfg_ptr, const std::int32_t* logical_positions,
     std::int32_t purpose, std::int32_t token_domain, std::int32_t num_tiles,
-    SamplingWorkspace workspace, DraftArgs draft) {
+    SamplingWorkspace workspace, DraftArgs draft, const SamplingConfig* const* configs) {
     const int col            = static_cast<int>(blockIdx.y);
     const int tid            = static_cast<int>(threadIdx.x);
-    const SamplingConfig cfg = *cfg_ptr;
+    SamplingConfig cfg;
+    if constexpr (Batched) {
+        cfg = *configs[col];
+    } else {
+        cfg = *cfg_ptr;
+    }
     const bool greedy        = !(cfg.temperature > 0.0f);
     const int cap            = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
 
@@ -202,8 +217,10 @@ void check_route(std::int32_t token_domain, std::int32_t columns, const char* wh
     }
 }
 
+template <bool Batched>
 void launch_sample(const float* logits, std::int32_t T, std::int32_t token_domain,
                    std::int32_t row_stride, const SamplingConfig* config,
+                   const SamplingConfig* const* configs,
                    const std::int32_t* positions, std::int32_t purpose, std::int32_t* out,
                    const DraftArgs& draft, void* workspace, std::size_t workspace_bytes,
                    cudaStream_t stream, const char* what) {
@@ -216,12 +233,12 @@ void launch_sample(const float* logits, std::int32_t T, std::int32_t token_domai
     const std::int32_t num_tiles      = partial_blocks < 64 ? partial_blocks : 64;
     const SamplingWorkspace scratch   = layout.bind(workspace);
     const dim3 partial_grid(static_cast<unsigned int>(num_tiles), static_cast<unsigned int>(T));
-    sampling_partial_topk_kernel<<<partial_grid, kSamplerBlock, 0, stream>>>(
-        logits, config, token_domain, row_stride, num_tiles, scratch, draft);
+    sampling_partial_topk_kernel<Batched><<<partial_grid, kSamplerBlock, 0, stream>>>(
+        logits, config, token_domain, row_stride, num_tiles, scratch, draft, configs);
     CUDA_CHECK(cudaGetLastError());
     const dim3 final_grid(1u, static_cast<unsigned int>(T));
-    sampling_finalize_sample_kernel<<<final_grid, kSamplerGroupBlock, 0, stream>>>(
-        out, config, positions, purpose, token_domain, num_tiles, scratch, draft);
+    sampling_finalize_sample_kernel<Batched><<<final_grid, kSamplerGroupBlock, 0, stream>>>(
+        out, config, positions, purpose, token_domain, num_tiles, scratch, draft, configs);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -237,8 +254,23 @@ void sample(const float* logits, std::int32_t T, std::int32_t token_domain,
             std::int32_t* out, void* workspace, std::size_t workspace_bytes,
             cudaStream_t stream) {
     if (T == 0) { return; }
-    launch_sample(logits, T, token_domain, dims::kVocab, config, positions, purpose, out, DraftArgs{},
-                  workspace, workspace_bytes, stream, "sample");
+    launch_sample<false>(logits, T, token_domain, dims::kVocab, config, nullptr, positions,
+                         purpose, out, DraftArgs{}, workspace, workspace_bytes, stream, "sample");
+}
+
+void sample_batched(const float* logits, std::int32_t rows, std::int32_t token_domain,
+                    const SamplingConfig* const* configs, const std::int32_t* positions,
+                    std::int32_t purpose, std::int32_t* out, void* workspace,
+                    std::size_t workspace_bytes, cudaStream_t stream) {
+    if (rows < 1 || rows > 16) {
+        throw std::invalid_argument("sample_batched: rows must be in [1, 16]");
+    }
+    if (configs == nullptr || positions == nullptr) {
+        throw std::invalid_argument("sample_batched: configs and positions must be non-null");
+    }
+    launch_sample<true>(logits, rows, token_domain, dims::kVocab, nullptr, configs, positions,
+                        purpose, out, DraftArgs{}, workspace, workspace_bytes, stream,
+                        "sample_batched");
 }
 
 void sample_drafts(const float* logits, std::int32_t rows, std::int32_t token_domain,
@@ -259,8 +291,9 @@ void sample_drafts(const float* logits, std::int32_t rows, std::int32_t token_do
     draft.draw            = draw;
     draft.dist            = dist;
     draft.count_tokens    = 0;
-    launch_sample(logits, rows, token_domain, row_stride, config, positions, kSamplePurposeDraft, out,
-                  draft, workspace, workspace_bytes, stream, "sample_drafts");
+    launch_sample<false>(logits, rows, token_domain, row_stride, config, nullptr, positions,
+                         kSamplePurposeDraft, out, draft, workspace, workspace_bytes, stream,
+                         "sample_drafts");
 }
 
 void increment_token_counts(const std::int32_t* token_ids, std::int32_t count,

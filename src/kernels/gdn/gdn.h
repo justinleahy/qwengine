@@ -117,6 +117,21 @@ void gdn_conv_decode(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
                      std::int32_t layer, const GdnStepControl* control, __nv_bfloat16* conv_out,
                      cudaStream_t stream);
 
+// Batched T = 1 decode over `rows` (1..8) independent sequences. Row r reads qkvz row r (row
+// stride kQkvzLd) and writes conv_out row r (row stride kConvChannels); its conv history is the
+// (control->source_slot, layer) image of the slot whose control is found at `control` +
+// row_slot[r] * slot_stride bytes (every slot's ModelState shares one allocation at a fixed
+// stride; `pool` / `control` are slot 0's). Per row bit-identical to gdn_conv_decode on that
+// sequence alone. `row_slot` is a device int32[rows] pointer; slot_stride is bytes.
+// `row_slot` is read before pdl_wait() (to prefetch the row's state), so it must be settled for
+// the whole step: written before the step's graph launch (e.g. a cudaMemcpyAsync issued before
+// it), never by a kernel of the step itself.
+void gdn_conv_decode_batched(const __nv_bfloat16* qkvz, const float* conv_w,
+                             const GdnStatePool& pool, std::int32_t layer,
+                             const GdnStepControl* control, const std::int32_t* row_slot,
+                             std::int64_t slot_stride, std::int32_t rows,
+                             __nv_bfloat16* conv_out, cudaStream_t stream);
+
 // T = 1..16 verify columns starting from (control->source_slot, layer); no state write. Writes
 // conv_out and the layer's conv record columns 0..T-1.
 void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
@@ -142,6 +157,16 @@ void gdn_recurrent_decode(const __nv_bfloat16* conv_out, const float* g, const f
                           const GdnStatePool& pool, std::int32_t layer,
                           const GdnStepControl* control, __nv_bfloat16* core,
                           cudaStream_t stream);
+
+// Batched T = 1 decode over `rows` (1..8) independent sequences: conv_out/g/beta/core rows r
+// (row strides kConvChannels / kValueHeads / kValueDim elements); per-row state and control are
+// found exactly as in gdn_conv_decode_batched (row_slot / slot_stride, slot 0's `pool` /
+// `control`). Per row bit-identical to gdn_recurrent_decode on that sequence alone.
+void gdn_recurrent_decode_batched(const __nv_bfloat16* conv_out, const float* g,
+                                  const float* beta, const GdnStatePool& pool,
+                                  std::int32_t layer, const GdnStepControl* control,
+                                  const std::int32_t* row_slot, std::int64_t slot_stride,
+                                  std::int32_t rows, __nv_bfloat16* core, cudaStream_t stream);
 
 // T = 1..16 verify columns from (control->source_slot, layer); no state write. Column t's output
 // is bit-identical to t+1 sequential gdn_recurrent_decode steps. Writes the layer's key/value/

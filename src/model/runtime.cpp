@@ -21,6 +21,9 @@ namespace {
 
 constexpr int32_t kDefaultDraftVocab = 32768;
 
+// Rounds `n` up to the next multiple of 4096 (the per-slot state stride alignment).
+constexpr std::size_t round_up_4k(std::size_t n) { return (n + 4095) & ~std::size_t(4095); }
+
 }  // namespace
 
 ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
@@ -125,8 +128,34 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         sopt.kv_format   = options_.kv;
         sopt.has_mtp     = options_.mtp;
         sopt.has_dflash  = has_dflash;
-        for (SequenceSlot& slot : slots_) {
-            slot.state = std::make_unique<ModelState>(sopt);
+        // All slots' ModelStates are carved from ONE zero-filled device allocation at a fixed
+        // stride, so every per-sequence device pointer of slot s equals slot 0's + s * stride.
+        slot_stride_ = static_cast<std::int64_t>(round_up_4k(ModelState::device_bytes(sopt)));
+        slot_states_ = DeviceBuffer(static_cast<std::size_t>(slot_stride_) * slots_.size());
+        slot_states_.fill(0);
+        for (std::size_t i = 0; i < slots_.size(); ++i) {
+            slots_[i].state = std::make_unique<ModelState>(
+                sopt, static_cast<unsigned char*>(slot_states_.p) + i * std::size_t(slot_stride_));
+        }
+        if (slots_.size() > 1) {
+            // Startup-only invariant: slot 1's per-sequence objects sit exactly one stride away
+            // from slot 0's, which is what batched kernels (P2-2..) rely on.
+            const ModelState& a = *slots_[0].state;
+            const ModelState& b = *slots_[1].state;
+            const std::int64_t stride = slot_stride_;
+            const auto check = [&](void* p0, void* p1, const char* field) {
+                if (static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(p1)) -
+                    static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(p0)) != stride) {
+                    throw std::logic_error(std::string("slot stride invariant broken: ") + field);
+                }
+            };
+            check(a.gdn_recurrent(0), b.gdn_recurrent(0), "gdn_recurrent(0)");
+            check(a.qsa(0).kv.k, b.qsa(0).kv.k, "qsa(0).kv.k");
+            check(a.qsa(0).ring, b.qsa(0).ring, "qsa(0).ring");
+            check(a.ple_conv_state(), b.ple_conv_state(), "ple_conv_state()");
+            if (a.has_dflash()) {
+                check(a.dflash_k_ring(0), b.dflash_k_ring(0), "dflash_k_ring(0)");
+            }
         }
 
         WorkspaceOptions wsopt;
@@ -279,8 +308,11 @@ void ModelRuntime::reset_dflash_supplement(std::span<const int32_t> seed_tokens)
 }
 
 void ModelRuntime::note_dflash_tokens(std::span<const int32_t> tokens) {
+    note_dflash_tokens(cur(), tokens);
+}
+
+void ModelRuntime::note_dflash_tokens(SequenceSlot& s, std::span<const int32_t> tokens) {
     if (dflash_in_draft_vocab_.empty()) return;
-    SequenceSlot& s  = cur();
     const uint32_t ep = s.dflash_supp_epoch;
     for (const int32_t tok : tokens) {
         if (tok < 0 || tok >= dims::kVocab) continue;
@@ -328,6 +360,31 @@ void ModelRuntime::commit(std::span<const int32_t> tokens) {
     cur().history = cur().history.advanced(tokens.data(), int(tokens.size()), eos);
     cur().position += int32_t(tokens.size());
     note_dflash_tokens(tokens);
+}
+
+SequenceSlot& ModelRuntime::slot(int32_t i) {
+    if (i < 0 || i >= int32_t(slots_.size())) throw std::out_of_range("slot index");
+    return slots_[std::size_t(i)];
+}
+
+const SequenceSlot& ModelRuntime::slot(int32_t i) const {
+    if (i < 0 || i >= int32_t(slots_.size())) throw std::out_of_range("slot index");
+    return slots_[std::size_t(i)];
+}
+
+ModelState& ModelRuntime::slot_state(int32_t i) { return *slot(i).state; }
+
+int32_t ModelRuntime::slot_position(int32_t i) const { return slot(i).position; }
+
+const io::NgramHistory& ModelRuntime::slot_history(int32_t i) const { return slot(i).history; }
+
+void ModelRuntime::commit_slot(int32_t i, std::span<const int32_t> tokens) {
+    SequenceSlot& s = slot(i);
+    const int32_t eos =
+        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+    s.history = s.history.advanced(tokens.data(), int(tokens.size()), eos);
+    s.position += int32_t(tokens.size());
+    note_dflash_tokens(s, tokens);
 }
 
 void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks,

@@ -127,20 +127,44 @@ __global__ void dflash_rmsnorm_bf16_kernel(const __nv_bfloat16* __restrict__ x,
 // ---------------------------------------------------------------------------
 // 3. Context KV ring write: K plain head RMSNorm + NeoX 1D RoPE + V copy
 
+// Phase 2 batched decode: Batched = true runs one row per blockIdx.x at position positions[row],
+// with the ring pointers offset by row_slot[row] * slot_stride bytes (row_slot settled before the
+// graph launch). Batched = false compiles that away, leaving the single-sequence path's codegen
+// unchanged.
+template <bool Batched>
 __global__ void dflash_context_kv_write_kernel(const __nv_bfloat16* __restrict__ kv_raw,
                                                const __nv_bfloat16* __restrict__ k_norm_w,
                                                const std::int32_t* __restrict__ pos0_dev,
                                                const std::int32_t* __restrict__ valid_count_dev,
                                                std::int32_t pos0_host, std::int32_t ring_mask,
                                                float eps, __nv_bfloat16* __restrict__ k_ring,
-                                               __nv_bfloat16* __restrict__ v_ring) {
-    const int t = static_cast<int>(blockIdx.x);
-    if (valid_count_dev && t >= *valid_count_dev) return;
+                                               __nv_bfloat16* __restrict__ v_ring,
+                                               const std::int32_t* __restrict__ positions,
+                                               const std::int32_t* __restrict__ row_slot,
+                                               std::int64_t slot_stride) {
+    int t;
+    if constexpr (Batched) {
+        t = static_cast<int>(blockIdx.x);
+    } else {
+        t     = static_cast<int>(blockIdx.x);
+        if (valid_count_dev && t >= *valid_count_dev) return;
+    }
 
-    const std::int32_t pos  = (pos0_dev ? *pos0_dev : pos0_host) + t;
+    std::int32_t pos;
+    if constexpr (Batched) {
+        pos = positions[t];
+    } else {
+        pos = (pos0_dev ? *pos0_dev : pos0_host) + t;
+    }
     const std::int32_t slot = pos & ring_mask;
     const int head          = static_cast<int>(blockIdx.y);  // 0,1 = K heads; 2,3 = V heads
     const int tid           = static_cast<int>(threadIdx.x); // 0..63 (2 warps = 64 pairs)
+
+    if constexpr (Batched) {
+        const std::int64_t off = static_cast<std::int64_t>(row_slot[t]) * slot_stride;
+        k_ring = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<char*>(k_ring) + off);
+        v_ring = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<char*>(v_ring) + off);
+    }
 
     const __nv_bfloat16* row = kv_raw + static_cast<std::int64_t>(t) * (2 * kDflashKvDim);
     if (head >= kDflashKvHeads) {
@@ -1008,8 +1032,29 @@ void dflash_context_kv_write(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k
     if ((ring_cap & (ring_cap - 1)) != 0) {
         throw std::invalid_argument("dflash_context_kv_write: ring_cap must be power of 2");
     }
-    dflash_context_kv_write_kernel<<<dim3(unsigned(T), 2 * kDflashKvHeads), 64, 0, stream>>>(
-        kv_raw, k_norm_w, pos0_dev, valid_count_dev, pos0_host, ring_cap - 1, eps, k_ring, v_ring);
+    dflash_context_kv_write_kernel<false><<<dim3(unsigned(T), 2 * kDflashKvHeads), 64, 0, stream>>>(
+        kv_raw, k_norm_w, pos0_dev, valid_count_dev, pos0_host, ring_cap - 1, eps, k_ring, v_ring,
+        nullptr, nullptr, 0);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash_context_kv_write_batched(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k_norm_w,
+                                     const std::int32_t* positions, const std::int32_t* row_slot,
+                                     std::int64_t slot_stride, std::int32_t rows,
+                                     std::int32_t ring_cap, float eps, __nv_bfloat16* k_ring,
+                                     __nv_bfloat16* v_ring, cudaStream_t stream) {
+    if (rows <= 0) return;
+    if ((ring_cap & (ring_cap - 1)) != 0) {
+        throw std::invalid_argument("dflash_context_kv_write_batched: ring_cap must be power of 2");
+    }
+    if (positions == nullptr || row_slot == nullptr) {
+        throw std::invalid_argument(
+            "dflash_context_kv_write_batched: positions and row_slot must be non-null");
+    }
+    dflash_context_kv_write_kernel<true><<<dim3(unsigned(rows), 2 * kDflashKvHeads), 64, 0,
+                                           stream>>>(kv_raw, k_norm_w, nullptr, nullptr, 0,
+                                                      ring_cap - 1, eps, k_ring, v_ring, positions,
+                                                      row_slot, slot_stride);
     CUDA_CHECK(cudaGetLastError());
 }
 

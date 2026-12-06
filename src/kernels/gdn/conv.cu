@@ -49,6 +49,24 @@ void gdn_conv_decode(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
                           conv_out));
 }
 
+void gdn_conv_decode_batched(const __nv_bfloat16* qkvz, const float* conv_w,
+                             const GdnStatePool& pool, std::int32_t layer,
+                             const GdnStepControl* control, const std::int32_t* row_slot,
+                             std::int64_t slot_stride, std::int32_t rows,
+                             __nv_bfloat16* conv_out, cudaStream_t stream) {
+    constexpr const char* kOp = "gdn_conv_decode_batched";
+    require_common(qkvz, conv_w, conv_out, kOp);
+    require_pool(pool, layer, control, kOp);
+    require(aligned(row_slot, 4), kOp, "invalid row_slot pointer");
+    require(rows >= 1 && rows <= 8, kOp, "rows must be 1..8");
+    require(slot_stride > 0 && (slot_stride % 256) == 0, kOp,
+            "slot_stride must be a positive multiple of 256");
+    CUDA_CHECK(pdl_launch(gdn::conv_decode_batched_kernel,
+                          dim3(gdn_dims::kConvChannels / kDecodeThreads, static_cast<unsigned>(rows)),
+                          dim3(kDecodeThreads), 0, stream, qkvz, conv_w, pool.conv, layer, control,
+                          conv_out, row_slot, slot_stride));
+}
+
 void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
                      std::int32_t layer, const GdnStepControl* control, const GdnRecords& records,
                      std::int32_t tokens, __nv_bfloat16* conv_out, cudaStream_t stream) {

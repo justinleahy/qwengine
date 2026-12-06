@@ -163,7 +163,7 @@ __device__ __forceinline__ std::int64_t record_column(std::int32_t layer, std::i
 // shared memory with independent asynchronous copies, forms each Q/K column's normalization scale
 // once, and runs the per-token transition from shared memory.
 
-enum class StagedMode { Decode, Record, Fold };
+enum class StagedMode { Decode, Record, Fold, BatchDecode };
 
 struct StagedParams {
     // Decode/Record sources: q/k/v views with a shared row stride, g/beta [T][48].
@@ -185,6 +185,10 @@ struct StagedParams {
     __nv_bfloat16* out;
     std::int32_t layer; // Decode/Record
     std::int32_t width;
+    // BatchDecode only: device row_slot[rows] and the byte stride between consecutive slots of
+    // the shared per-slot allocation. nullptr / 0 keeps the plain single-sequence decode.
+    const std::int32_t* row_slot;
+    std::int64_t slot_stride;
 };
 
 // Fold: conv history of the committed prefix, tail3(source history ‖ record[0:commit]).
@@ -288,6 +292,27 @@ __device__ __forceinline__ void staged_decode_fast(const StagedParams& p, int ti
             __float2bfloat16(attn_val * kOutputScale);
     }
     store_state_tile(state, state_ptr, dv_base, dqk_base);
+}
+
+// Batched T = 1 decode: blockIdx.y selects the row. Row r reads conv_out/g/beta/core row r and
+// the state/control of the slot found at row_slot[r] * slot_stride bytes, then runs the identical
+// staged_decode_fast arithmetic (bit-identical to a single-sequence decode of that row alone).
+__device__ __forceinline__ void staged_decode_batched(const StagedParams& p, int tile, int row) {
+    const std::int64_t bytes =
+        static_cast<std::int64_t>(pdl_coherent(p.row_slot)[row]) * p.slot_stride;
+    StagedParams row_p = p;
+    row_p.recurrent = reinterpret_cast<float*>(reinterpret_cast<char*>(p.recurrent) + bytes);
+    row_p.control   = reinterpret_cast<const GdnStepControl*>(
+        reinterpret_cast<const char*>(p.control) + bytes);
+    const __nv_bfloat16* const row_base =
+        p.q + static_cast<std::int64_t>(row) * kConvChannels;
+    row_p.q    = row_base;
+    row_p.k    = row_base + gdn_dims::kKeyDim;
+    row_p.v    = row_base + 2 * gdn_dims::kKeyDim;
+    row_p.g    = p.g + static_cast<std::int64_t>(row) * gdn_dims::kValueHeads;
+    row_p.beta = p.beta + static_cast<std::int64_t>(row) * gdn_dims::kValueHeads;
+    row_p.out  = p.out + static_cast<std::int64_t>(row) * gdn_dims::kValueDim;
+    staged_decode_fast(row_p, tile);
 }
 
 // Verify record path: prefetches the 60 MB recurrent state tile BEFORE pdl_wait() (overlapping
@@ -518,6 +543,11 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 4)
     if constexpr (Mode == StagedMode::Decode) {
         const int tile = static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x);
         staged_decode_fast(p, tile);
+        return;
+    }
+    if constexpr (Mode == StagedMode::BatchDecode) {
+        const int tile = static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x);
+        staged_decode_batched(p, tile, static_cast<int>(blockIdx.y));
         return;
     }
     if constexpr (Mode == StagedMode::Record) {

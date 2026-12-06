@@ -114,6 +114,8 @@ Disable thinking with `--no-thinking` or `--reasoning-effort off`. Supported Qwe
 
 Add `--parallel N` (1–16) to serve up to N requests at once. `--ctx` is the total context, split evenly across the N slots (each slot needs at least 4,096 tokens). Each slot keeps its own sequence state, CUDA graphs and prefix snapshots, and requests go to the idle slot with the longest matching prompt prefix. Slots take turns on the GPU after every decode step and prefill chunk, so concurrent streams interleave instead of queueing; total decode throughput stays at single-stream levels.
 
+`--batch-min N` (0, or 2–8) raises that ceiling: instead of one sequence per GPU pass, the engine can decode up to 8 slots in a **single batched forward pass**. At a decode boundary a slot that has no one to wait for keeps decoding alone; once at least N slots are ready at the same time, the slot holding the GPU runs one batched step for all of them (each row keeps its own position, sampling config and PLE history, so output is bit-exact with plain single-sequence decoding; seeded sampling under speculative decoding draws from different RNG streams, so it differs token-wise but not in distribution). The default is automatic: **2** when `--spec none`, **4** otherwise, always clamped to 8 and to `--parallel`; it is off with `--parallel 1` and whenever MTP drafting is active (`--spec mtp`, or `--spec auto` without a DFlash checkpoint). Measured on one RTX 5090: 395 tok/s for a plain single sequence, **1117 tok/s aggregate at 4 concurrent slots** and **1691 tok/s at 8** (4.27× a single stream), versus ~1080 tok/s for DFlash speculative decoding of one sequence. Set `--batch-min 0` to force the old one-sequence-per-turn behaviour.
+
 Exposes:
 - `GET /health`
 - `GET /v1/models`

@@ -115,7 +115,18 @@ public:
     [[nodiscard]] int32_t position() const noexcept { return cur().position; }
     [[nodiscard]] const io::NgramHistory& ngram_history() const noexcept { return cur().history; }
 
+    // Same per-sequence views for ANY slot, independent of active_ (used by the batched Phase 2
+    // decode, where one step decodes several slots at once). Bounds-checked.
+    [[nodiscard]] ModelState& slot_state(int32_t i);
+    [[nodiscard]] int32_t slot_position(int32_t i) const;
+    [[nodiscard]] const io::NgramHistory& slot_history(int32_t i) const;
+
     [[nodiscard]] int32_t slot_count() const noexcept { return int32_t(slots_.size()); }
+    // Byte distance between the same per-sequence device object of consecutive slots (all slots'
+    // ModelStates share one allocation with identical layout).
+    [[nodiscard]] std::int64_t slot_stride() const noexcept { return slot_stride_; }
+    // Device bytes held by the shared per-slot ModelState allocation (memory reporting).
+    [[nodiscard]] std::size_t state_bytes_total() const noexcept { return slot_states_.bytes; }
     [[nodiscard]] int32_t active_slot() const noexcept { return active_; }
     // Makes slot i the target of every per-sequence call (state(), position(), prefill, commit,
     // snapshots, ...). Synchronizes the main stream first when switching to a different slot.
@@ -141,6 +152,9 @@ public:
 
     // Advance position/history after tokens were committed by a decode/verify step.
     void commit(std::span<const int32_t> tokens);
+    // Same as commit() but for slot i: advances that slot's history/position and notes the
+    // DFlash2 supplement. Never changes the active slot and never syncs the stream.
+    void commit_slot(int32_t i, std::span<const int32_t> tokens);
 
     // DFlash2 per-sequence recently-used out-of-draft-vocab token supplement (<= 512 ids).
     void reset_dflash_supplement(std::span<const int32_t> seed_tokens = {});
@@ -159,6 +173,9 @@ private:
                        const PrefillHooks* hooks);
     [[nodiscard]] SequenceSlot& cur() noexcept { return slots_[std::size_t(active_)]; }
     [[nodiscard]] const SequenceSlot& cur() const noexcept { return slots_[std::size_t(active_)]; }
+    [[nodiscard]] SequenceSlot& slot(int32_t i);
+    [[nodiscard]] const SequenceSlot& slot(int32_t i) const;
+    void note_dflash_tokens(SequenceSlot& s, std::span<const int32_t> tokens);
 
     RuntimeOptions options_;
     ModelConfig config_;
@@ -182,6 +199,10 @@ private:
     std::vector<uint8_t> dflash_in_draft_vocab_;
     std::unique_ptr<PinnedHostBuffer> dflash_supp_stage_;
 
+    // One device allocation backing every slot's ModelState, carved at slot_stride_ intervals.
+    // Declared before slots_ so it outlives the ModelStates that view it (reverse destruction).
+    DeviceBuffer slot_states_;
+    std::int64_t slot_stride_ = 0;
     std::vector<SequenceSlot> slots_;
     int32_t active_ = 0;
 };

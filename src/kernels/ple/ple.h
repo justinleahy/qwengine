@@ -44,6 +44,14 @@ void ple_gather_dequant(const PleDeviceTable& table, const std::int32_t* tokens,
                         const std::int32_t* history_dev, std::int32_t prev1_host,
                         std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream);
 
+// Batched VRAM-table gather over `rows` (1..8) independent sequences: row r is token tokens[r] of
+// its own sequence with n-gram history history_dev[2r] = prev1, history_dev[2r + 1] = prev2 (rows
+// never see each other). Per row bit-identical to
+// ple_gather_dequant(table, tokens + r, 1, history_dev + 2r, 0, 0, E + r * kHidden, ...).
+void ple_gather_dequant_batched(const PleDeviceTable& table, const std::int32_t* tokens,
+                                std::int32_t rows, const std::int32_t* history_dev,
+                                __nv_bfloat16* E, cudaStream_t stream);
+
 struct PleMixWeights {
     const float* norm_key    = nullptr; // [8192] (1+w)
     const float* norm_query  = nullptr; // [8192] (1+w)
@@ -67,6 +75,20 @@ void ple_mix(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const Ple
              __nv_bfloat16* conv_state, __nv_bfloat16* c_record, std::int32_t T,
              bool commit_state, void* workspace, std::size_t workspace_bytes,
              cudaStream_t stream);
+
+// Batched T = 1 decode over `rows` (1..8) independent sequences: X/K/V/c_record rows r (row
+// strides kStreamHidden / kStreamHidden / kHidden / kStreamHidden elements). Row r's conv history
+// (BF16 [9][8192]) is at conv_state + row_slot[r] * slot_stride bytes (slot 0's conv_state; every
+// slot's ModelState shares one allocation at a fixed stride); it is read for taps t-9, t-6, t-3
+// (t = 0 per row: history rows 0, 3, 6) and then committed (shift by one, append c_record row r),
+// exactly as ple_mix(T = 1, commit_state = true) does for that sequence alone (bit-identical per
+// row). row_slot: device int32[rows], settled for the step (read after pdl_wait, like the other
+// kernel pointers); slot_stride: bytes. workspace >= ple_mix_workspace_bytes(rows).
+void ple_mix_batched(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
+                     const PleMixWeights& w, __nv_bfloat16* conv_state,
+                     const std::int32_t* row_slot, std::int64_t slot_stride, std::int32_t rows,
+                     __nv_bfloat16* c_record, void* workspace, std::size_t workspace_bytes,
+                     cudaStream_t stream);
 
 // conv_state = last 9 of (conv_state || c_record[0:n]) with n = clamp(*n_commit, 0, max_commit)
 // read from device memory (accepted drafts + 1). c_record is BF16 [>= max_commit][8192].
