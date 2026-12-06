@@ -86,12 +86,33 @@ std::array<QsaKvPlane, 4> qsa_kv_planes(QsaKvFormat format, int32_t capacity_tok
 void qsa_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_bfloat16* v,
                    int64_t v_ld, const int32_t* positions, int32_t tokens, cudaStream_t stream);
 
+// Batched T = 1 decode (Phase 2): `rows` independent sequences, one token each (rows 1..8). Row
+// r's K/V are dense inputs at k + r * 512 and v + r * v_ld; its cache planes (k, v, k_scale,
+// v_scale) live at row_slot[r] * slot_stride bytes past `cache`'s slot-0 planes (every slot's
+// state shares one allocation at a fixed byte stride). Per row bit-identical to qsa_kv_append
+// with tokens = 1 on that row's slot. `row_slot` is a device int32[rows] array, settled for the
+// whole step.
+void qsa_kv_append_batched(const QsaKvCache& cache, const __nv_bfloat16* k,
+                           const __nv_bfloat16* v, int64_t v_ld, const int32_t* positions,
+                           const int32_t* row_slot, int64_t slot_stride, int32_t rows,
+                           cudaStream_t stream);
+
 // Fused Q/K RMSNorm + RoPE + paged KV append (K8V8 runs in one 20-CTA/token launch without
 // materializing ws.k; K8V4/BF16 fall back to qsa_qk_norm_rope + qsa_kv_append using k_scratch).
 void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                                 const float* q_norm, const float* k_norm, const int32_t* positions,
                                 int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
                                 cudaStream_t stream);
+
+// Batched T = 1 decode of qsa_qk_norm_rope_kv_append (see qsa_kv_append_batched for the
+// row_slot / slot_stride convention). qkv is dense [rows][9216]; q_out dense [rows][24][256];
+// k_scratch dense [rows][2][256] (used only by the K8V4/BF16 fallback). Per row bit-identical to
+// qsa_qk_norm_rope_kv_append with tokens = 1 on that row's slot.
+void qsa_qk_norm_rope_kv_append_batched(const QsaKvCache& cache, const __nv_bfloat16* qkv,
+                                        const float* q_norm, const float* k_norm,
+                                        const int32_t* positions, const int32_t* row_slot,
+                                        int64_t slot_stride, int32_t rows, __nv_bfloat16* q_out,
+                                        __nv_bfloat16* k_scratch, cudaStream_t stream);
 
 // ---------------------------------------------------------------------------------------------
 // 3. Indexer prepare.
@@ -122,6 +143,16 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
                      __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream);
 
+// Batched T = 1 decode of indexer_prepare (see qsa_kv_append_batched for the row_slot /
+// slot_stride convention): idx is dense [rows][640], q_idx dense [rows][4][128], and ring /
+// block_keys are slot-0 pointers (each row uses its own ring and block keys, no cross-row reads).
+// Per row bit-identical to indexer_prepare with tokens = 1 on that row's slot.
+void indexer_prepare_batched(const __nv_bfloat16* idx, const int32_t* positions,
+                             const int32_t* row_slot, int64_t slot_stride, int32_t rows,
+                             const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
+                             __nv_bfloat16* block_keys, __nv_bfloat16* q_idx,
+                             cudaStream_t stream);
+
 // ---------------------------------------------------------------------------------------------
 // 4. Indexer score + top-k.
 // ---------------------------------------------------------------------------------------------
@@ -141,6 +172,16 @@ void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_k
                         const int32_t* positions, int32_t tokens, int32_t max_blocks,
                         void* workspace, size_t workspace_bytes, int32_t* selected,
                         int32_t* counts, cudaStream_t stream);
+
+// Batched T = 1 decode of indexer_score_topk (see indexer_prepare_batched for the row_slot /
+// slot_stride convention): q_idx dense [rows][4][128], positions [rows], block_keys a slot-0
+// pointer (row r scores against its own slot at row_slot[r] * slot_stride bytes past it).
+// Per row bit-identical to indexer_score_topk with tokens = 1 on that row's slot.
+void indexer_score_topk_batched(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
+                                const int32_t* positions, const int32_t* row_slot,
+                                int64_t slot_stride, int32_t rows, int32_t max_blocks,
+                                void* workspace, size_t workspace_bytes, int32_t* selected,
+                                int32_t* counts, cudaStream_t stream);
 
 // ---------------------------------------------------------------------------------------------
 // 5. Sparse attention.
@@ -163,5 +204,19 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
                    cudaStream_t stream);
+
+// Batched T = 1 decode of qsa_attention (see qsa_kv_append_batched for the row_slot / slot_stride
+// convention): q dense [rows][16][256], qkv dense [rows][9216], positions / selected [rows][512] /
+// counts dense per row, out dense [rows][16][256]; `cache` describes slot 0 and row r attends to
+// the cache at row_slot[r] * slot_stride bytes past it. Every row splits its keys exactly as a
+// tokens = 1 call would, so per row this is bit-identical to qsa_attention with tokens = 1 on that
+// row's slot. Rows 1..8.
+size_t qsa_attention_batched_workspace_bytes(int32_t rows);
+void qsa_attention_batched(const QsaKvCache& cache, const __nv_bfloat16* q,
+                           const __nv_bfloat16* qkv, const int32_t* positions,
+                           const int32_t* selected, const int32_t* counts,
+                           const int32_t* row_slot, int64_t slot_stride, int32_t rows,
+                           void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
+                           cudaStream_t stream);
 
 }  // namespace qwengine::kernels

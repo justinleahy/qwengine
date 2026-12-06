@@ -74,6 +74,18 @@ void dflash_context_kv_write(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k
                              float eps, __nv_bfloat16* k_ring, __nv_bfloat16* v_ring,
                              cudaStream_t stream);
 
+// Phase 2 batched decode: one context row per batch row. Row r's `kv_raw` row r (BF16
+// [rows][512]) is written at position positions[r] (device I32 [rows]) into ITS slot's rings:
+// the k_ring/v_ring slot-0 pointers are offset by row_slot[r] * slot_stride bytes each. `row_slot`
+// is a settled device I32 [rows] array (written before the graph launch). Bit-exact with
+// dflash_context_kv_write(kv_raw + r*512, k_norm_w, &positions[r], one, T=1, 0, ring_cap, eps,
+// slot_k_ring, slot_v_ring) per row.
+void dflash_context_kv_write_batched(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k_norm_w,
+                                     const std::int32_t* positions, const std::int32_t* row_slot,
+                                     std::int64_t slot_stride, std::int32_t rows,
+                                     std::int32_t ring_cap, float eps, __nv_bfloat16* k_ring,
+                                     __nv_bfloat16* v_ring, cudaStream_t stream);
+
 // Builds block embeddings BF16 [B][2048]: row 0 = embed[*anchor_dev], rows 1..B-1 = embed[mask_id],
 // and computes layer-0 plain RMSNorm into `norm0_out` BF16 [B][2048].
 // Also computes `*frontier_out = (pos0_dev ? *pos0_dev : 0) + (add_count_dev ? *add_count_dev : 0)`

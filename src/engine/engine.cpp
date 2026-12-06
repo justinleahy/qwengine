@@ -14,6 +14,7 @@
 #include "engine/scheduler.h"
 #include "engine/session.h"
 #include "engine/speculation.h"
+#include "model/batch_step.h"
 #include "model/runtime.h"
 #include "model/step_graph.h"
 #include "text/frontend.h"
@@ -216,10 +217,27 @@ public:
         std::shared_ptr<RequestState> assigned;  // guarded by mu
         bool busy = false;                       // guarded by mu
         std::uint64_t last_used = 0;             // guarded by mu
+        // Batched-decode handoff (Phase 2). A slot that reaches a decode boundary while another
+        // slot is waiting marks itself ready and gives up the turn; the turn holder then runs ONE
+        // batched decode step for up to 8 ready slots. Everything here is guarded by bmu_ and is
+        // only ever read/written by this slot's own worker thread or by the current turn holder.
+        bool batch_ready      = false;  // waiting for a leader to batch this slot
+        std::int32_t batch_anchor = 0;  // its last generated, not yet committed token
+        std::uint64_t ready_seq   = 0;  // mark order; lowest ready_seq is batched first
+        bool batch_has_token      = false;  // a leader decoded this slot's next token
+        std::int32_t batch_token  = 0;
+        std::exception_ptr batch_error;     // the leader's batched step failed
     };
     std::vector<std::unique_ptr<Slot>> slots_;
     engine::FairTurnLock turn_;
     std::uint64_t use_clock_ = 0;
+    // Batched decode. bmu_ guards the per-slot handoff fields above. Lock order: turn_ (outer) ->
+    // bmu_; bmu_ is never held across a GPU call or across a turn_ operation, and is never nested
+    // with mu (the dispatch mutex). batch_min_ is the effective threshold, fixed at start_runtime.
+    std::mutex bmu_;
+    std::uint64_t ready_clock_ = 0;
+    std::uint32_t batch_min_   = 0;
+    std::unique_ptr<model::BatchStepRunner> batch_;
 
 private:
     // Holds the turn (and selects its slot) for the lifetime of the object. Always constructed
@@ -271,6 +289,10 @@ Engine::Impl::Impl(EngineOptions engine_options)
           }
           if (options.parallel == 0 || options.parallel > 16) {
               throw std::invalid_argument("parallel must be in [1, 16]");
+          }
+          if (options.batch_min != -1 && options.batch_min != 0 &&
+              (options.batch_min < 2 || options.batch_min > 8)) {
+              throw std::invalid_argument("batch_min must be -1, 0 or in [2, 8]");
           }
           if (slot_context(options) < 4096) {
               throw std::invalid_argument("per-slot context max_context / parallel is smaller than "
@@ -429,6 +451,25 @@ void Engine::Impl::start_runtime() {
         slots_.push_back(std::move(slot));
     }
     rt_->select_slot(0);
+
+    // Batched decode (Phase 2). Off for a single slot (nothing to batch with) and whenever MTP
+    // drafting is active (also --spec auto without DFlash: batched steps skip the MTP layer); otherwise at least two slots must be decode-ready for one batched step, and the
+    // threshold can never exceed the graph width or the number of slots.
+    if (options.parallel > 1 && !mtp) {
+        std::uint32_t batch_min = options.batch_min < 0
+                                      ? (options.speculative.backend == SpeculativeBackend::None ? 2U
+                                                                                                 : 4U)
+                                      : static_cast<std::uint32_t>(options.batch_min);
+        batch_min = std::min(batch_min, 8U);
+        batch_min = std::min(batch_min, options.parallel);
+        if (batch_min > 0) {
+            batch_min_ = batch_min;
+            batch_     = std::make_unique<model::BatchStepRunner>(*rt_, options.use_cuda_graph,
+                                                                  dflash);
+            batch_->warmup_graphs();
+            spdlog::info("batched decode enabled: min {} slots per batched step", batch_min_);
+        }
+    }
 
     const auto& ws = rt_->weights().stats();
     std::lock_guard lock(mu);
@@ -763,8 +804,165 @@ void Engine::Impl::process(Slot& slot, RequestState& rq) {
             }
             timed.width = 0;
         };
+
+        // ---- Batched decode boundary (Phase 2) ---------------------------------------------
+        // batch_min_ == 0 keeps the pre-Phase-2 path exactly: yield_turn() plus one single-sequence
+        // step per turn. Otherwise a slot that reaches a decode boundary hands the GPU to the slots
+        // that are waiting and, when enough of them are ready, decodes all of them in ONE batched
+        // forward pass instead of its own single step.
+        const std::uint32_t batch_min = batch_min_;
+        // May this request take part in a batched step right now? Computed from exactly the
+        // conditions the single-step path checks immediately below (target control, cancellation,
+        // model budget, context capacity), so a slot that is about to leave the loop never joins a
+        // batch and a batched token is never produced for a slot that has stopped decoding.
+        const auto batch_eligible = [&]() {
+            if (decision.continuation == text::ContinuationAction::ApplyTargetControl) return false;
+            if (rq.cancelled.load()) return false;
+            const std::int32_t pos       = rt_->position();
+            const auto remaining         = static_cast<std::uint32_t>(effective - generated.size());
+            if (session.model_token_budget_remaining(remaining) == 0) return false;
+            return pos + 1 <= capacity;
+        };
+        // Takes the token a leader produced for this slot and commits it exactly like a single step
+        // with licensed = {tok}, accepted = 0 would. Rethrows the leader's error when its batched
+        // step failed, so this request fails instead of decoding on a stale state.
+        const auto consume_batch_token = [&]() -> bool {
+            std::int32_t token            = 0;
+            std::exception_ptr error;
+            {
+                std::lock_guard lock(bmu_);
+                if (!slot.batch_has_token && !slot.batch_error) return false;
+                error               = std::move(slot.batch_error);
+                token               = slot.batch_token;
+                slot.batch_has_token = false;
+                slot.batch_error     = nullptr;
+            }
+            if (error) std::rethrow_exception(error);
+            // Flush (and clear) any measurement the last single step left pending, so the speculation
+            // controller never sees a width that was not used.
+            record_timed();
+            const TokenId tok = static_cast<TokenId>(token);
+            slot.seq.push_back(tok);
+            anchor        = tok;
+            mtp_available = 0;  // the batched step offered no drafts; the runner's are stale
+            local_.committed_decode_tokens += 1;
+            ++local_.batched_tokens;
+            decision = feed(std::span<const TokenId>(&tok, 1));
+            slot.runner->forget_drafts();
+            return true;
+        };
+        // Runs ONE batched decode step for this slot and up to 7 other ready slots.
+        const auto lead_batch = [&]() {
+            std::array<model::BatchRow, dims::kMaxGraphWidth> rows{};
+            std::size_t n = 0;
+            {
+                // Taking and clearing happen under ONE bmu_ hold: a slot is never taken twice, and a
+                // slot whose own thread already cleared its ready flag is never taken. config_device()
+                // is a plain device-pointer getter, so reading it here holds no GPU or turn resource.
+                std::lock_guard lock(bmu_);
+                rows[n++] = model::BatchRow{static_cast<std::int32_t>(slot.index), anchor,
+                                            slot.runner->config_device()};
+                while (n < rows.size()) {
+                    Slot* best = nullptr;
+                    for (auto& other : slots_) {
+                        if (other.get() == &slot || !other->batch_ready) continue;
+                        if (best == nullptr || other->ready_seq < best->ready_seq) best = other.get();
+                    }
+                    if (best == nullptr) break;
+                    best->batch_ready = false;
+                    rows[n++] = model::BatchRow{static_cast<std::int32_t>(best->index),
+                                                best->batch_anchor, best->runner->config_device()};
+                }
+            }
+            double secs                                       = 0.0;
+            std::array<std::int32_t, dims::kMaxGraphWidth> out{};
+            try {
+                out = batch_->step(std::span<const model::BatchRow>(rows.data(), n), &secs);
+            } catch (...) {
+                const std::exception_ptr error = std::current_exception();
+                {
+                    std::lock_guard lock(bmu_);
+                    for (std::size_t r = 1; r < n; ++r) {
+                        slots_[static_cast<std::size_t>(rows[r].slot)]->batch_error = error;
+                    }
+                }
+                throw;
+            }
+            {
+                // Row 0 is this slot: its anchor was committed by the batched step too, so its
+                // token is handed over the same way and consumed at the top of the decode loop.
+                std::lock_guard lock(bmu_);
+                for (std::size_t r = 0; r < n; ++r) {
+                    auto* row_slot             = slots_[static_cast<std::size_t>(rows[r].slot)].get();
+                    row_slot->batch_token      = out[r];
+                    row_slot->batch_has_token  = true;
+                }
+            }
+            ++local_.batched_steps;
+            if (local_.batched_steps % 32 == 0) publish_stats();
+        };
+        // Leads a batch when this slot is eligible and enough others are ready. Never yields: the
+        // caller either got its batch or falls through to the single-step path.
+        const auto try_lead_batch = [&]() -> bool {
+            if (!batch_eligible()) return false;
+            std::size_t ready_others = 0;
+            {
+                std::lock_guard lock(bmu_);
+                for (const auto& other : slots_) {
+                    if (other.get() == &slot) continue;
+                    // A slot still holding a token from the previous batch is queued for the turn
+                    // and will be ready again right after consuming it: wait for it instead of
+                    // splitting the streams into small batches. The last consumer leads.
+                    if (other->batch_has_token) return false;
+                    if (other->batch_ready) ++ready_others;
+                }
+            }
+            if (ready_others + 1 < batch_min) return false;
+            lead_batch();
+            return true;
+        };
+        // Clears this slot's ready flag on every way out of the wait below, including an exception
+        // from the turn handover: a slot that stopped waiting must never be picked up by a later
+        // batch with a stale anchor.
+        struct ReadyGuard {
+            explicit ReadyGuard(Engine::Impl& impl, Slot& slot) : impl_(impl), slot_(slot) {}
+            ~ReadyGuard() {
+                std::lock_guard lock(impl_.bmu_);
+                slot_.batch_ready = false;
+            }
+            ReadyGuard(const ReadyGuard&)            = delete;
+            ReadyGuard& operator=(const ReadyGuard&) = delete;
+
+            Engine::Impl& impl_;
+            Slot& slot_;
+        };
+        // The decode-step boundary. Returns true when the loop must restart because a batched token
+        // was consumed or a batch was led; false means "yield if anyone is waiting, then fall
+        // through to the single-step path below" (so the loop always makes progress).
+        const auto batch_boundary = [&]() -> bool {
+            if (consume_batch_token()) return true;
+            if (try_lead_batch()) return true;
+            if (!turn_.has_waiters()) return false;
+            {
+                ReadyGuard guard(*this, slot);
+                if (batch_eligible()) {
+                    std::lock_guard lock(bmu_);
+                    slot.batch_anchor = anchor;
+                    slot.batch_ready  = true;
+                    slot.ready_seq    = ++ready_clock_;
+                }
+                yield_turn(slot);  // bmu_ is NOT held here
+            }
+            if (consume_batch_token()) return true;
+            return try_lead_batch();
+        };
+
         while (!decision.finished()) {
-            yield_turn(slot);
+            if (batch_min > 0) {
+                if (batch_boundary()) continue;
+            } else {
+                yield_turn(slot);
+            }
             if (decision.continuation == text::ContinuationAction::ApplyTargetControl) {
                 record_timed();
                 const auto control_span = session.pending_control_tokens();

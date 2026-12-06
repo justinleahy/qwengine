@@ -41,6 +41,9 @@ class StepRunner {
   [[nodiscard]] bool dflash() const noexcept { return dflash_; }
   // The runtime slot this runner's captured graphs were built against.
   [[nodiscard]] int32_t slot() const noexcept { return slot_; }
+  // Device-resident sampling parameters (one per request). A batched decode step feeds this
+  // pointer to kernels::sample_batched so each batch row samples with its own slot's config.
+  [[nodiscard]] const kernels::SamplingConfig* config_device() const noexcept { return config_dev_; }
 
   // Sampling parameters for the request; resets the generated-token counts (penalties).
   void set_sampling(const kernels::SamplingConfig& config);
@@ -59,6 +62,14 @@ class StepRunner {
 
   // Drops captured graphs (e.g. after the KV/state buffers were reallocated).
   void reset_graphs();
+
+  // Drops the remembered drafts of the previous result. The engine calls this after a slot took
+  // part in a batched decode step: its context moved forward by one token, so those drafts are
+  // stale and can no longer be offered as `drafts` of the next verify step.
+  void forget_drafts() noexcept {
+    last_mtp_.fill(0);
+    last_mtp_count_ = 0;
+  }
 
   // Pre-captures hot decode/verify CUDA graphs for both sampled and raw-greedy modes so the first
   // requests never pay graph capture latency inside measured decode time.

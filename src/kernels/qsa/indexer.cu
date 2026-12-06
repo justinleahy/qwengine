@@ -168,6 +168,44 @@ __global__ __launch_bounds__(256) void indexer_ring_update_kernel(
     ring_update(pdl_coherent(idx), positions[0], tokens, ring, static_cast<int>(threadIdx.x), 256);
 }
 
+// Batched T = 1 decode (Phase 2): one CTA per row, `rows` independent sequences. Row r does
+// exactly what indexer_prepare_kernel<true> does for a single token: its 4 query rows (rope at
+// positions[r]), its block row when positions[r] % 4 == 3 (raw keys from its own ring plus its
+// own key from idx), then its ring update. Its ring / block keys sit at row_slot[r] * slot_stride
+// bytes past the slot-0 pointers (settled: row_slot is read before pdl_wait()). q_idx stays dense:
+// row r writes q_idx rows r * kIdxHeads .. r * kIdxHeads + 3.
+__global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_batched_kernel(
+    const __nv_bfloat16* __restrict__ idx, const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ row_slot, std::int64_t slot_stride,
+    const float2* __restrict__ q_norm, const float2* __restrict__ k_norm,
+    __nv_bfloat16* __restrict__ ring, __nv_bfloat16* __restrict__ block_keys,
+    __nv_bfloat16* __restrict__ q_idx) {
+    pdl_trigger();
+    const int thread = static_cast<int>(threadIdx.x);
+    const int warp   = thread >> 5;
+    const int lane   = thread & 31;
+    const int row    = static_cast<int>(blockIdx.x);
+    const std::int32_t p = positions[row];
+    const std::int64_t bytes =
+        static_cast<std::int64_t>(pdl_coherent(row_slot)[row]) * slot_stride;
+    __nv_bfloat16* const own_ring = reinterpret_cast<__nv_bfloat16*>(
+        reinterpret_cast<char*>(ring) + bytes);
+    __nv_bfloat16* const own_block_keys = reinterpret_cast<__nv_bfloat16*>(
+        reinterpret_cast<char*>(block_keys) + bytes);
+    const __nv_bfloat16* own_idx = idx + static_cast<std::int64_t>(row) * qsa::kIdxLd;
+    __nv_bfloat16* const own_q_idx =
+        q_idx + static_cast<std::int64_t>(row) * qsa::kIdxHeads * qsa::kIdxDim;
+    pdl_wait();
+    own_idx = pdl_coherent(own_idx);
+    // Rows [0, kIdxHeads] are the query rows plus the (maybe empty) block row; prepare_row
+    // self-guards the block row when p % 4 != 3, exactly as the single-sequence kernel does.
+    for (int r = warp; r <= qsa::kIdxHeads; r += kPrepareWarps) {
+        prepare_row(r, own_idx, p, 1, q_norm, k_norm, own_ring, own_block_keys, own_q_idx, lane);
+    }
+    __syncthreads();
+    ring_update(own_idx, p, 1, own_ring, thread, kPrepareWarps * 32);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Score: scores[t][b] = sum_h relu(q[t][h] . k[b]) / sqrt(128), FP32 from bf16 m16n8k16 MMA.
 // One CTA = 4 warps = 16 query tokens (warp w: tokens 4w..4w+3, its 16 MMA rows are the 16
@@ -200,22 +238,39 @@ __device__ __forceinline__ void score_load_tile(__nv_bfloat16* tile,
     }
 }
 
+// Batched (Phase 2): one CTA per row, one query token each (blockIdx.y), block keys offset to
+// that row's slot; otherwise identical to the single-sequence kernel.
+template <bool Batched>
 __global__ __launch_bounds__(kScoreWarps * 32) void indexer_score_kernel(
     const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ block_keys,
     const std::int32_t* __restrict__ positions, std::int32_t tokens, std::int32_t max_blocks,
-    std::int32_t tiles_per_cta, float* __restrict__ scores, std::int32_t ld) {
+    std::int32_t tiles_per_cta, float* __restrict__ scores, std::int32_t ld,
+    const std::int32_t* row_slot, std::int64_t slot_stride) {
     __shared__ alignas(16) __nv_bfloat16 tiles[2][kScoreTileBlocks * kScoreStride];
     pdl_trigger();
+    if constexpr (Batched) {
+        // Offset every pointer to the row's slice, so the CTA does exactly what a tokens = 1 call
+        // on that row's slot does. row_slot is settled: read it before pdl_wait().
+        const int row = static_cast<int>(blockIdx.y);
+        const std::int64_t bytes =
+            static_cast<std::int64_t>(pdl_coherent(row_slot)[row]) * slot_stride;
+        block_keys = reinterpret_cast<const __nv_bfloat16*>(
+            reinterpret_cast<const char*>(block_keys) + bytes);
+        q_idx     += static_cast<std::int64_t>(row) * qsa::kIdxHeads * qsa::kIdxDim;
+        positions += row;
+        scores    += static_cast<std::int64_t>(row) * ld;
+    }
     pdl_wait();
     q_idx                = pdl_coherent(q_idx);
     block_keys           = pdl_coherent(block_keys);
     const int thread     = static_cast<int>(threadIdx.x);
     const int warp       = thread >> 5;
     const int lane       = thread & 31;
-    const int token_base = static_cast<int>(blockIdx.y) * kScoreTokens;
+    const int token_base = Batched ? 0 : static_cast<int>(blockIdx.y) * kScoreTokens;
+    const std::int32_t eff_tokens = Batched ? 1 : tokens;
 
     // Highest block count among this CTA's queries; all-dense CTAs have nothing to score.
-    const int last_token = min(tokens, token_base + kScoreTokens) - 1;
+    const int last_token = min(eff_tokens, token_base + kScoreTokens) - 1;
     const int nb_max     = min(max_blocks, (positions[last_token] + 1) / qsa::kBlock);
     if (nb_max <= qsa::kTopBlocks) return;
     const int tile_first = static_cast<int>(blockIdx.x) * tiles_per_cta;
@@ -225,15 +280,15 @@ __global__ __launch_bounds__(kScoreWarps * 32) void indexer_score_kernel(
 
     // A fragments (16 rows x 128) straight from global: rows token*4 + head are contiguous.
     const int warp_token = token_base + warp * 4;
-    const bool warp_active = warp_token < tokens;
+    const bool warp_active = warp_token < eff_tokens;
     const int g = lane >> 2;
     const int c = lane & 3;
     unsigned a[8][4];
     {
         const int row0   = warp_token * qsa::kIdxHeads + g;
         const int row1   = row0 + 8;
-        const bool ok0   = row0 < tokens * qsa::kIdxHeads;
-        const bool ok1   = row1 < tokens * qsa::kIdxHeads;
+        const bool ok0   = row0 < eff_tokens * qsa::kIdxHeads;
+        const bool ok1   = row1 < eff_tokens * qsa::kIdxHeads;
         const auto* q0   = reinterpret_cast<const unsigned*>(q_idx + static_cast<std::int64_t>(row0) * qsa::kIdxDim);
         const auto* q1   = reinterpret_cast<const unsigned*>(q_idx + static_cast<std::int64_t>(row1) * qsa::kIdxDim);
 #pragma unroll
@@ -288,12 +343,12 @@ __global__ __launch_bounds__(kScoreWarps * 32) void indexer_score_kernel(
                         const int t1    = t0 + 2;
                         if (block < nb_max) {  // nb_max is even-safe: guard each column
                             const bool two = block + 1 < nb_max;
-                            if (t0 < tokens) {
+                            if (t0 < eff_tokens) {
                                 float* dst = scores + static_cast<std::int64_t>(t0) * ld + block;
                                 dst[0] = __fdiv_rn(v[0], kScoreDivisor);
                                 if (two) dst[1] = __fdiv_rn(v[1], kScoreDivisor);
                             }
-                            if (t1 < tokens) {
+                            if (t1 < eff_tokens) {
                                 float* dst = scores + static_cast<std::int64_t>(t1) * ld + block;
                                 dst[0] = __fdiv_rn(v[2], kScoreDivisor);
                                 if (two) dst[1] = __fdiv_rn(v[3], kScoreDivisor);
@@ -645,6 +700,31 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
     CUDA_CHECK(cudaGetLastError());
 }
 
+void indexer_prepare_batched(const __nv_bfloat16* idx, const int32_t* positions,
+                             const int32_t* row_slot, int64_t slot_stride, int32_t rows,
+                             const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
+                             __nv_bfloat16* block_keys, __nv_bfloat16* q_idx,
+                             cudaStream_t stream) {
+    if (rows < 1 || rows > 8) {
+        throw std::invalid_argument("indexer_prepare_batched: rows must be in [1, 8]");
+    }
+    if (idx == nullptr || positions == nullptr || row_slot == nullptr || q_norm == nullptr ||
+        k_norm == nullptr || ring == nullptr || block_keys == nullptr || q_idx == nullptr) {
+        throw std::invalid_argument("indexer_prepare_batched: null pointer");
+    }
+    if (slot_stride <= 0 || slot_stride % 256 != 0) {
+        throw std::invalid_argument(
+            "indexer_prepare_batched: slot_stride must be positive and a multiple of 256");
+    }
+    const auto* qn = reinterpret_cast<const float2*>(q_norm);
+    const auto* kn = reinterpret_cast<const float2*>(k_norm);
+    CUDA_CHECK(pdl_launch(indexer_prepare_batched_kernel,
+                          dim3(static_cast<unsigned>(rows)), dim3(kPrepareWarps * 32), 0, stream,
+                          idx, positions, row_slot, slot_stride, qn, kn, ring, block_keys,
+                          q_idx));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 size_t indexer_score_workspace_bytes(int32_t tokens, int32_t max_blocks) {
     const std::size_t rows = static_cast<std::size_t>(std::min(tokens, kQueryChunk));
     return rows * static_cast<std::size_t>(score_ld(std::max(max_blocks, 0))) * sizeof(float);
@@ -669,11 +749,12 @@ void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_k
             const int tiles_per_cta = chunk <= kScoreTokens ? 2 : 8;
             const dim3 grid(static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta),
                             static_cast<unsigned>((chunk + kScoreTokens - 1) / kScoreTokens));
-            CUDA_CHECK(pdl_launch(indexer_score_kernel, grid, dim3(kScoreWarps * 32), 0, stream,
+            CUDA_CHECK(pdl_launch(indexer_score_kernel<false>, grid, dim3(kScoreWarps * 32), 0,
+                                  stream,
                                   static_cast<const __nv_bfloat16*>(
                                       q_idx + static_cast<std::int64_t>(begin) * qsa::kIdxHeads * qsa::kIdxDim),
                                   static_cast<const __nv_bfloat16*>(block_keys), positions + begin, chunk,
-                                  max_blocks, tiles_per_cta, scores, ld));
+                                  max_blocks, tiles_per_cta, scores, ld, nullptr, 0));
             CUDA_CHECK(cudaGetLastError());
         }
         CUDA_CHECK(pdl_launch(indexer_select_kernel, dim3(chunk), dim3(kSelectThreads), 0, stream,
@@ -681,6 +762,48 @@ void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_k
                               selected + static_cast<std::int64_t>(begin) * qsa::kTopBlocks, counts + begin));
         CUDA_CHECK(cudaGetLastError());
     }
+}
+
+void indexer_score_topk_batched(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
+                                const int32_t* positions, const int32_t* row_slot,
+                                int64_t slot_stride, int32_t rows, int32_t max_blocks,
+                                void* workspace, size_t workspace_bytes, int32_t* selected,
+                                int32_t* counts, cudaStream_t stream) {
+    if (rows < 1 || rows > 8) {
+        throw std::invalid_argument("indexer_score_topk_batched: rows must be in [1, 8]");
+    }
+    if (q_idx == nullptr || block_keys == nullptr || positions == nullptr || row_slot == nullptr ||
+        workspace == nullptr || selected == nullptr || counts == nullptr) {
+        throw std::invalid_argument("indexer_score_topk_batched: null pointer");
+    }
+    if (slot_stride <= 0 || slot_stride % 256 != 0) {
+        throw std::invalid_argument(
+            "indexer_score_topk_batched: slot_stride must be positive and a multiple of 256");
+    }
+    if (max_blocks < 0) throw std::invalid_argument("indexer_score_topk_batched: negative max_blocks");
+    const bool need_scores = max_blocks > qsa::kTopBlocks;
+    if (need_scores && workspace_bytes < indexer_score_workspace_bytes(rows, max_blocks)) {
+        throw std::invalid_argument("indexer_score_topk_batched: workspace too small");
+    }
+    auto* scores          = static_cast<float*>(workspace);
+    const int ld          = score_ld(max_blocks);
+    const int total_tiles = (max_blocks + kScoreTileBlocks - 1) / kScoreTileBlocks;
+    if (need_scores) {
+        // The same tile partitioning a tokens = 1 call uses (chunk = 1 -> tiles_per_cta = 2);
+        // grid.y = rows, one CTA row per sequence.
+        const int tiles_per_cta = 2;
+        const dim3 grid(static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta),
+                        static_cast<unsigned>(rows));
+        CUDA_CHECK(pdl_launch(indexer_score_kernel<true>, grid, dim3(kScoreWarps * 32), 0, stream,
+                              q_idx, block_keys, positions, 1, max_blocks, tiles_per_cta, scores, ld,
+                              row_slot, slot_stride));
+        CUDA_CHECK(cudaGetLastError());
+    }
+    // Select is per-token and rows are independent: one CTA per row, row r's scores at row r.
+    CUDA_CHECK(pdl_launch(indexer_select_kernel, dim3(rows), dim3(kSelectThreads), 0, stream,
+                          static_cast<const float*>(scores), max_blocks, ld, positions, selected,
+                          counts));
+    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace qwengine::kernels

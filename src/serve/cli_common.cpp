@@ -97,6 +97,12 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.max_context = parse_u32(value("--ctx"), "ctx");
     } else if (arg == "--parallel") {
         options.parallel = parse_u32(value("--parallel"), "parallel");
+    } else if (arg == "--batch-min") {
+        const int batch_min = parse_nonnegative_int(value("--batch-min"), "batch-min");
+        if (batch_min != 0 && (batch_min < 2 || batch_min > 8)) {
+            throw std::invalid_argument("--batch-min must be 0 or in [2,8]");
+        }
+        options.batch_min = batch_min;
     } else if (arg == "--prefill-chunk") {
         options.prefill_chunk = parse_u32(value("--prefill-chunk"), "prefill-chunk");
     } else if (arg == "--spec") {
@@ -153,6 +159,10 @@ void validate_engine_options(const EngineOptions& options) {
     if (options.parallel < 1 || options.parallel > 16) {
         throw std::invalid_argument("--parallel must be in [1,16]");
     }
+    if (options.batch_min != -1 && options.batch_min != 0 &&
+        (options.batch_min < 2 || options.batch_min > 8)) {
+        throw std::invalid_argument("--batch-min must be -1, 0 or in [2,8]");
+    }
     if (slot_context(options) < 4096 || slot_context(options) < options.prefill_chunk) {
         throw std::invalid_argument(
             "--ctx / --parallel leaves fewer than 4096 tokens (or less than --prefill-chunk) per "
@@ -173,6 +183,7 @@ std::string engine_flags_usage() {
            "  --dflash-full-head        use full 248K lm_head for DFlash2 unary top-16 (default: 32K + 512 supplement)\n"
            "  --ctx N                   max context tokens, total across slots (default 131072)\n"
            "  --parallel N              concurrent request slots; --ctx is split across them (default 1)\n"
+           "  --batch-min N             min decode-ready slots for a batched decode step: 0 off, 2..8 (default auto)\n"
            "  --prefill-chunk N         prefill chunk tokens, multiple of 8 (default 4096)\n"
            "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"
            "  --kv k8v8|k8v4|bf16       KV cache storage (default k8v8)\n"

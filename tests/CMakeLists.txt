@@ -35,3 +35,15 @@ target_link_libraries(test_dflash2 PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME dflash2 COMMAND test_dflash2)
+
+add_executable(test_batched_kernels test_batched_kernels.cu)
+qwengine_internal_includes(test_batched_kernels)
+target_link_libraries(test_batched_kernels PRIVATE
+  qwengine_kernels_dflash
+  qwengine_kernels_gdn
+  qwengine_kernels_head
+  qwengine_kernels_ple
+  qwengine_kernels_qsa
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME batched_kernels COMMAND test_batched_kernels)

@@ -37,7 +37,7 @@ struct RuntimeAblation {
     uint64_t mlp_mask      = ~uint64_t(0);
 };
 
-enum class Pass : uint8_t { Prefill, Decode, Verify };
+enum class Pass : uint8_t { Prefill, Decode, Verify, Batch };
 
 struct StepIo {
     int32_t T                      = 0;
@@ -50,6 +50,13 @@ struct StepIo {
     const int32_t* ple_history_dev = nullptr;
     int32_t ple_prev1              = dims::kEosToken;
     int32_t ple_prev2              = dims::kEosToken;
+    // Batch only (pass == Batch, T = rows, 2..8 independent sequences, one token per row).
+    // tokens/positions are per-row device arrays (positions are NOT consecutive) and
+    // ple_history_dev is device [rows][2] {prev1, prev2} per row. All ignored otherwise.
+    const int32_t* row_slot        = nullptr;  // device [T], settled before the step launches
+    int64_t slot_stride            = 0;        // bytes between consecutive slots' ModelStates
+    ModelState* batch_state0       = nullptr;  // slot 0's ModelState: every Batch-pass state
+                                               // pointer is taken from it, never ctx_.state
 };
 
 struct ForwardContext {
@@ -109,6 +116,12 @@ public:
     void dflash_context_materialize(int32_t T, const int32_t* pos0_dev,
                                     const int32_t* valid_count_dev, int32_t pos0_host,
                                     cudaStream_t s);
+    // DFlash2 batched decode: one context row per batch row (rows valid everywhere, unlike the
+    // decode/verify valid_count guard). Row r is written at positions_dev[r] into ITS slot's
+    // rings: k_ring/v_ring slot-0 pointers (state0) offset by row_slot[r] * slot_stride bytes.
+    void dflash_context_materialize_batched(int32_t rows, const int32_t* positions_dev,
+                                            const int32_t* row_slot, int64_t slot_stride,
+                                            ModelState& state0, cudaStream_t s);
     // DFlash2 5-layer block-diffusion draft + candidate selector (writes 7 drafts + distributions).
     void dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_dev,
                             const int32_t* add_count_dev, const uint32_t* seq_dev,

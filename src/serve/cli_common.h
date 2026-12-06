@@ -26,7 +26,8 @@ enum class LogLevel : std::uint8_t { Trace, Debug, Info, Warning, Error, Critica
 using RequireValue = std::function<const char*(const char* flag)>;
 
 // Engine startup flags shared by all apps:
-//   --model-dir PATH (alias --pack) --ctx N --parallel N --prefill-chunk N --spec auto|mtp|lookup|none
+//   --model-dir PATH (alias --pack) --ctx N --parallel N --batch-min N --prefill-chunk N
+//   --spec auto|mtp|lookup|none
 //   --kv k8v8|k8v4|bf16 --dense fp8|bf16 --no-cuda-graph --read-threads N --snapshots N
 //   --device N --chat-template FILE
 // Returns false when `arg` is not one of them.

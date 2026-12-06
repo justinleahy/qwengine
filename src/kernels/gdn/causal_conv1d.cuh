@@ -69,6 +69,42 @@ __global__ void conv_decode_kernel(const __nv_bfloat16* __restrict__ x,
     history[2 * kConvC + c] = x0;
 }
 
+// Batched T = 1 decode (grid y = rows): every CTA handles one (channel, row) pair. Row r reads x
+// row r, writes out row r and updates the conv history of the slot whose control sits at
+// row_slot[r] * slot_stride bytes past `control` (the same fixed-stride slot allocation). Per row
+// bit-identical to conv_decode_kernel on that slot alone.
+__global__ void conv_decode_batched_kernel(const __nv_bfloat16* __restrict__ x,
+                                           const float* __restrict__ weight,
+                                           __nv_bfloat16* __restrict__ conv_states,
+                                           std::int32_t layer,
+                                           const GdnStepControl* __restrict__ control,
+                                           __nv_bfloat16* __restrict__ out,
+                                           const std::int32_t* __restrict__ row_slot,
+                                           std::int64_t slot_stride) {
+    pdl_trigger();
+    const std::int32_t row   = static_cast<std::int32_t>(blockIdx.y);
+    const std::int64_t bytes =
+        static_cast<std::int64_t>(pdl_coherent(row_slot)[row]) * slot_stride;
+    __nv_bfloat16* const states = reinterpret_cast<__nv_bfloat16*>(
+        reinterpret_cast<char*>(conv_states) + bytes);
+    const GdnStepControl* const ctrl = reinterpret_cast<const GdnStepControl*>(
+        reinterpret_cast<const char*>(control) + bytes);
+    const std::int64_t c = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    if (c >= kConvC) { return; }
+    const float4 w         = conv_weight(weight, c);
+    __nv_bfloat16* history = states + conv_history_offset(pdl_load_settled(&ctrl->source_slot),
+                                                          layer);
+    const __nv_bfloat16 s0 = ld_bf16_cg(history + c);
+    const __nv_bfloat16 s1 = ld_bf16_cg(history + kConvC + c);
+    const __nv_bfloat16 s2 = ld_bf16_cg(history + 2 * kConvC + c);
+    pdl_wait();
+    const __nv_bfloat16 x0 = pdl_coherent(x + row * kXLd)[c];
+    out[row * kConvC + c]  = __float2bfloat16_rn(conv4_silu(w, s0, s1, s2, x0));
+    history[c]              = s1;
+    history[kConvC + c]     = s2;
+    history[2 * kConvC + c] = x0;
+}
+
 // T <= 16 verify columns from the selected slot's history; no state write. Zero-smem, zero-barrier
 // 1-thread-per-channel form: loads conv weight and 3 history taps once before pdl_wait(), then
 // streams T tokens through registers (4x less weight traffic, 2.5x fewer x loads vs 2D CTA).

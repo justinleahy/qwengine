@@ -79,6 +79,24 @@ void gdn_recurrent_decode(const __nv_bfloat16* conv_out, const float* g, const f
     CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::Decode>, grid, kBlock, 0, stream, p));
 }
 
+void gdn_recurrent_decode_batched(const __nv_bfloat16* conv_out, const float* g,
+                                  const float* beta, const GdnStatePool& pool,
+                                  std::int32_t layer, const GdnStepControl* control,
+                                  const std::int32_t* row_slot, std::int64_t slot_stride,
+                                  std::int32_t rows, __nv_bfloat16* core, cudaStream_t stream) {
+    constexpr const char* kOp = "gdn_recurrent_decode_batched";
+    StagedParams p = source_params(conv_out, g, beta, pool, layer, control, core, 1, kOp);
+    require(rows >= 1 && rows <= 8, kOp, "rows must be 1..8");
+    require(aligned(row_slot, 4), kOp, "invalid row_slot pointer");
+    require(slot_stride > 0 && (slot_stride % 256) == 0, kOp,
+            "slot_stride must be a positive multiple of 256");
+    p.row_slot    = row_slot;
+    p.slot_stride = slot_stride;
+    const dim3 grid(gdn::kValueHeadCount, static_cast<unsigned>(rows), gdn::kStateTiles);
+    CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::BatchDecode>, grid, kBlock, 0, stream,
+                          p));
+}
+
 void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                           const GdnStatePool& pool, std::int32_t layer,
                           const GdnStepControl* control, const GdnRecords& records,

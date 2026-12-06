@@ -79,6 +79,20 @@ void sample(const float* logits, std::int32_t T, std::int32_t token_domain,
             const SamplingConfig* config, const std::int32_t* positions, std::int32_t purpose,
             std::int32_t* out, void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
 
+/**
+ * Phase 2 batched decode: one token per logit row r < rows, logit row r using its own
+ * device-resident config. `configs` is a DEVICE array [rows] of device SamplingConfig pointers;
+ * row r samples from *configs[r] (temperature, top_k/top_p/min_p, penalties, seed, and that
+ * config's token_counts, which row r increments independently). Logits are dense [rows][kVocab]
+ * like sample(), positions is device I32 [rows], out is device I32 [rows]. Every row is
+ * bit-identical to sample() with T = 1 on that row's state/config. Requires rows in [1, 16] and a
+ * workspace of at least sampling_workspace_bytes(token_domain, rows).
+ */
+void sample_batched(const float* logits, std::int32_t rows, std::int32_t token_domain,
+                    const SamplingConfig* const* configs, const std::int32_t* positions,
+                    std::int32_t purpose, std::int32_t* out, void* workspace,
+                    std::size_t workspace_bytes, cudaStream_t stream);
+
 // The truncated distribution a draft token was drawn from (token ids, descending probability).
 // n == 0: the draft is a fixed choice (an argmax or a looked-up token), a one-hot proposal.
 inline constexpr std::int32_t kDraftSupport = 20;

@@ -184,7 +184,10 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.ple_ws = w.ple_ws_bytes ? c.bytes(w.ple_ws_bytes) : nullptr;
   w.score_ws_bytes = kernels::indexer_score_workspace_bytes(o.max_tokens, o.max_blocks);
   w.score_ws = w.score_ws_bytes ? c.bytes(w.score_ws_bytes) : nullptr;
-  w.attn_ws_bytes = kernels::qsa_attention_workspace_bytes(o.max_tokens);
+  // Phase 2 batched decode runs a tokens = 1 query per row (split count qsa_attention_splits(1)),
+  // which is not covered by the plain max-over-T bound above.
+  w.attn_ws_bytes = std::max(kernels::qsa_attention_workspace_bytes(o.max_tokens),
+                             kernels::qsa_attention_batched_workspace_bytes(dims::kMaxGraphWidth));
   w.attn_ws = w.attn_ws_bytes ? c.bytes(w.attn_ws_bytes) : nullptr;
   w.sample_ws_bytes = kernels::sampling_workspace_bytes(dims::kVocab, dims::kMaxStepTokens);
   w.sample_ws = w.sample_ws_bytes ? c.bytes(w.sample_ws_bytes) : nullptr;

@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 
 namespace qwengine::kernels {
 namespace {
@@ -80,7 +81,22 @@ __device__ __forceinline__ void append_k8v4_row(const __nv_bfloat16* __restrict_
     }
 }
 
+// Per-row cache offset for the batched T = 1 decode (Phase 2): row `token`'s planes live at
+// row_slot[token] * slot_stride bytes past the slot-0 planes. `row_slot` is settled (written
+// before the graph launch); read it coherently after pdl_wait(). Batched = false compiles the
+// offset away, leaving the single-sequence path's codegen unchanged.
+template <bool Batched>
+__device__ __forceinline__ std::int64_t qsa_kv_slot_bytes(const std::int32_t* row_slot,
+                                                          std::int64_t slot_stride, int token) {
+    if constexpr (Batched) {
+        return static_cast<std::int64_t>(pdl_coherent(row_slot)[token]) * slot_stride;
+    } else {
+        return 0;
+    }
+}
+
 // Programmatic dependents (pdl.cuh): K and V are read after pdl_wait() through coherent loads.
+template <bool Batched>
 __launch_bounds__(kWarps * 32) __global__
     void qsa_kv_append_k8v4_kernel(const __nv_bfloat16* __restrict__ k,
                                    const __nv_bfloat16* __restrict__ v, std::int64_t v_ld,
@@ -88,7 +104,9 @@ __launch_bounds__(kWarps * 32) __global__
                                    std::uint8_t* __restrict__ cache_k,
                                    std::uint8_t* __restrict__ cache_v,
                                    __half* __restrict__ scale_k,
-                                   std::uint8_t* __restrict__ scale_v, std::int32_t tokens) {
+                                   std::uint8_t* __restrict__ scale_v, std::int32_t tokens,
+                                   const std::int32_t* __restrict__ row_slot,
+                                   std::int64_t slot_stride) {
     __shared__ float scratch[kWarps][qsa::kHeadDim];
     pdl_trigger();
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -99,6 +117,13 @@ __launch_bounds__(kWarps * 32) __global__
     const int token    = unit / qsa::kKvHeads;
     const int position = positions[token];
     pdl_wait();
+    if constexpr (Batched) {
+        const std::int64_t off = qsa_kv_slot_bytes<Batched>(row_slot, slot_stride, token);
+        cache_k = reinterpret_cast<std::uint8_t*>(reinterpret_cast<char*>(cache_k) + off);
+        cache_v = reinterpret_cast<std::uint8_t*>(reinterpret_cast<char*>(cache_v) + off);
+        scale_k = reinterpret_cast<__half*>(reinterpret_cast<char*>(scale_k) + off);
+        scale_v = reinterpret_cast<std::uint8_t*>(reinterpret_cast<char*>(scale_v) + off);
+    }
     append_k8v4_row(pdl_coherent(k) + (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) *
                                           qsa::kHeadDim,
                     pdl_coherent(v) + static_cast<std::int64_t>(token) * v_ld + kv_head * qsa::kHeadDim,
@@ -107,6 +132,7 @@ __launch_bounds__(kWarps * 32) __global__
 }
 
 // K8V8: K and V both use the row-256 E4M3 codec (one warp per (token, KV head)).
+template <bool Batched>
 __launch_bounds__(kWarps * 32) __global__
     void qsa_kv_append_k8v8_kernel(const __nv_bfloat16* __restrict__ k,
                                    const __nv_bfloat16* __restrict__ v, std::int64_t v_ld,
@@ -114,7 +140,8 @@ __launch_bounds__(kWarps * 32) __global__
                                    std::uint8_t* __restrict__ cache_k,
                                    std::uint8_t* __restrict__ cache_v,
                                    __half* __restrict__ scale_k, __half* __restrict__ scale_v,
-                                   std::int32_t tokens) {
+                                   std::int32_t tokens, const std::int32_t* __restrict__ row_slot,
+                                   std::int64_t slot_stride) {
     pdl_trigger();
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -126,6 +153,13 @@ __launch_bounds__(kWarps * 32) __global__
     const int page     = paged_kv_physical_page(position);
     const int offset   = position & kPagedKVPageMask;
     pdl_wait();
+    if constexpr (Batched) {
+        const std::int64_t off = qsa_kv_slot_bytes<Batched>(row_slot, slot_stride, token);
+        cache_k = reinterpret_cast<std::uint8_t*>(reinterpret_cast<char*>(cache_k) + off);
+        cache_v = reinterpret_cast<std::uint8_t*>(reinterpret_cast<char*>(cache_v) + off);
+        scale_k = reinterpret_cast<__half*>(reinterpret_cast<char*>(scale_k) + off);
+        scale_v = reinterpret_cast<__half*>(reinterpret_cast<char*>(scale_v) + off);
+    }
     append_fp8_row(pdl_coherent(k) + (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) *
                                          qsa::kHeadDim,
                    cache_k, scale_k, kv_head, page, offset, lane);
@@ -134,12 +168,16 @@ __launch_bounds__(kWarps * 32) __global__
 }
 
 // One warp copies one (token, KV head) row of K and of V: 512 bytes each, 16 bytes per lane.
+// BF16: k_scale = v_scale = nullptr, so only the two cache planes take the row offset.
+template <bool Batched>
 __launch_bounds__(kWarps * 32) __global__
     void qsa_kv_append_bf16_kernel(const __nv_bfloat16* __restrict__ k,
                                    const __nv_bfloat16* __restrict__ v, std::int64_t v_ld,
                                    const std::int32_t* __restrict__ positions,
                                    __nv_bfloat16* __restrict__ cache_k,
-                                   __nv_bfloat16* __restrict__ cache_v, std::int32_t tokens) {
+                                   __nv_bfloat16* __restrict__ cache_v, std::int32_t tokens,
+                                   const std::int32_t* __restrict__ row_slot,
+                                   std::int64_t slot_stride) {
     pdl_trigger();
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -151,6 +189,11 @@ __launch_bounds__(kWarps * 32) __global__
     const std::int64_t dst =
         paged_kv_position_offset<qsa::kHeadDim, qsa::kKvHeads>(kv_head, position, lane * 8);
     pdl_wait();
+    if constexpr (Batched) {
+        const std::int64_t off = qsa_kv_slot_bytes<Batched>(row_slot, slot_stride, token);
+        cache_k = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<char*>(cache_k) + off);
+        cache_v = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<char*>(cache_v) + off);
+    }
     const __nv_bfloat16* k_row =
         pdl_coherent(k) + (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) * qsa::kHeadDim;
     const __nv_bfloat16* v_row =
@@ -166,12 +209,17 @@ constexpr int kFusedUnitsPerToken = qsa::kHeads + 2 * qsa::kKvHeads;  // 20
 constexpr int kFusedHeadPairs     = qsa::kHeadDim / 2;                // 128
 constexpr int kFusedRotaryPairs   = 16;
 
+// Batched T = 1 decode (Phase 2): one token per row; row r's qkv/q_out rows are dense and its
+// cache planes sit at row_slot[r] * slot_stride bytes past the slot-0 planes. Batched = false
+// leaves the single-sequence path's codegen unchanged.
+template <bool Batched>
 __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
     const __nv_bfloat16* __restrict__ qkv, const float* __restrict__ q_weight,
     const float* __restrict__ k_weight, const std::int32_t* __restrict__ positions,
     __nv_bfloat162* __restrict__ q_out, std::uint8_t* __restrict__ cache_k,
     std::uint8_t* __restrict__ cache_v, __half* __restrict__ scale_k,
-    __half* __restrict__ scale_v) {
+    __half* __restrict__ scale_v, const std::int32_t* __restrict__ row_slot,
+    std::int64_t slot_stride) {
     __shared__ __nv_bfloat162 s_k[kFusedHeadPairs];
     pdl_trigger();
     const int lane  = static_cast<int>(threadIdx.x);
@@ -186,6 +234,11 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
         const int page     = paged_kv_physical_page(position);
         const int offset   = position & kPagedKVPageMask;
         pdl_wait();
+        if constexpr (Batched) {
+            const std::int64_t off = qsa_kv_slot_bytes<Batched>(row_slot, slot_stride, token);
+            cache_v = reinterpret_cast<std::uint8_t*>(reinterpret_cast<char*>(cache_v) + off);
+            scale_v = reinterpret_cast<__half*>(reinterpret_cast<char*>(scale_v) + off);
+        }
         const __nv_bfloat16* v_row = pdl_coherent(qkv) +
                                      static_cast<std::int64_t>(token) * qsa::kQkvLd +
                                      qsa::kValueCol + kv_head * qsa::kHeadDim;
@@ -204,6 +257,11 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
     qsa_rope_sincos(position, frequency, &s0, &c0);
     qsa_rope_sincos(position, frequency + 1, &s1, &c1);
     pdl_wait();
+    if constexpr (Batched) {
+        const std::int64_t off = qsa_kv_slot_bytes<Batched>(row_slot, slot_stride, token);
+        cache_k = reinterpret_cast<std::uint8_t*>(reinterpret_cast<char*>(cache_k) + off);
+        scale_k = reinterpret_cast<__half*>(reinterpret_cast<char*>(scale_k) + off);
+    }
     const std::int64_t in_offset =
         static_cast<std::int64_t>(token) * qsa::kQkvLd +
         (query ? sub * 2 * qsa::kHeadDim : qsa::kKeyCol + (sub - qsa::kHeads) * qsa::kHeadDim);
@@ -308,26 +366,85 @@ QsaKvCache qsa_kv_cache_view(QsaKvFormat format, void* base, int32_t capacity_to
     return cache;
 }
 
+namespace {
+
+// Shared validation for the batched launchers (Phase 2 convention: rows 1..8, slot_stride a
+// positive multiple of 256, every pointer non-null).
+void require_batched(const char* op, const void* k_or_qkv, const void* positions,
+                     const void* row_slot, int64_t slot_stride, int32_t rows) {
+    if (rows < 1 || rows > 8) {
+        throw std::invalid_argument(std::string(op) + ": rows must be 1..8");
+    }
+    if (k_or_qkv == nullptr || positions == nullptr || row_slot == nullptr) {
+        throw std::invalid_argument(std::string(op) + ": null pointer");
+    }
+    if (slot_stride <= 0 || slot_stride % 256 != 0) {
+        throw std::invalid_argument(std::string(op) +
+                                    ": slot_stride must be a positive multiple of 256");
+    }
+}
+
+}  // namespace
+
 void qsa_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_bfloat16* v,
                    int64_t v_ld, const int32_t* positions, int32_t tokens, cudaStream_t stream) {
     if (tokens <= 0) return;
     const int units = tokens * qsa::kKvHeads;
     const int grid  = (units + kWarps - 1) / kWarps;
     if (cache.format == QsaKvFormat::K8V4) {
-        CUDA_CHECK(pdl_launch(qsa_kv_append_k8v4_kernel, dim3(grid), dim3(kWarps * 32), 0, stream, k, v,
-                              v_ld, positions, static_cast<std::uint8_t*>(cache.k),
-                              static_cast<std::uint8_t*>(cache.v), static_cast<__half*>(cache.k_scale),
-                              static_cast<std::uint8_t*>(cache.v_scale), tokens));
+        CUDA_CHECK(pdl_launch(qsa_kv_append_k8v4_kernel<false>, dim3(grid), dim3(kWarps * 32), 0,
+                              stream, k, v, v_ld, positions,
+                              static_cast<std::uint8_t*>(cache.k),
+                              static_cast<std::uint8_t*>(cache.v),
+                              static_cast<__half*>(cache.k_scale),
+                              static_cast<std::uint8_t*>(cache.v_scale), tokens, nullptr,
+                              static_cast<std::int64_t>(0)));
     } else if (cache.format == QsaKvFormat::K8V8) {
-        CUDA_CHECK(pdl_launch(qsa_kv_append_k8v8_kernel, dim3(grid), dim3(kWarps * 32), 0, stream, k, v,
-                              v_ld, positions, static_cast<std::uint8_t*>(cache.k),
-                              static_cast<std::uint8_t*>(cache.v), static_cast<__half*>(cache.k_scale),
-                              static_cast<__half*>(cache.v_scale), tokens));
+        CUDA_CHECK(pdl_launch(qsa_kv_append_k8v8_kernel<false>, dim3(grid), dim3(kWarps * 32), 0,
+                              stream, k, v, v_ld, positions,
+                              static_cast<std::uint8_t*>(cache.k),
+                              static_cast<std::uint8_t*>(cache.v),
+                              static_cast<__half*>(cache.k_scale),
+                              static_cast<__half*>(cache.v_scale), tokens, nullptr,
+                              static_cast<std::int64_t>(0)));
     } else {
-        CUDA_CHECK(pdl_launch(qsa_kv_append_bf16_kernel, dim3(grid), dim3(kWarps * 32), 0, stream, k, v,
-                              v_ld, positions, static_cast<__nv_bfloat16*>(cache.k),
-                              static_cast<__nv_bfloat16*>(cache.v), tokens));
+        CUDA_CHECK(pdl_launch(qsa_kv_append_bf16_kernel<false>, dim3(grid), dim3(kWarps * 32), 0,
+                              stream, k, v, v_ld, positions,
+                              static_cast<__nv_bfloat16*>(cache.k),
+                              static_cast<__nv_bfloat16*>(cache.v), tokens, nullptr,
+                              static_cast<std::int64_t>(0)));
     }
+}
+
+void qsa_kv_append_batched(const QsaKvCache& cache, const __nv_bfloat16* k,
+                           const __nv_bfloat16* v, int64_t v_ld, const int32_t* positions,
+                           const int32_t* row_slot, int64_t slot_stride, int32_t rows,
+                           cudaStream_t stream) {
+    require_batched("qsa_kv_append_batched", k, positions, row_slot, slot_stride, rows);
+    const int units = rows * qsa::kKvHeads;
+    const int grid  = (units + kWarps - 1) / kWarps;
+    if (cache.format == QsaKvFormat::K8V4) {
+        CUDA_CHECK(pdl_launch(qsa_kv_append_k8v4_kernel<true>, dim3(grid), dim3(kWarps * 32), 0,
+                              stream, k, v, v_ld, positions,
+                              static_cast<std::uint8_t*>(cache.k),
+                              static_cast<std::uint8_t*>(cache.v),
+                              static_cast<__half*>(cache.k_scale),
+                              static_cast<std::uint8_t*>(cache.v_scale), rows, row_slot,
+                              slot_stride));
+    } else if (cache.format == QsaKvFormat::K8V8) {
+        CUDA_CHECK(pdl_launch(qsa_kv_append_k8v8_kernel<true>, dim3(grid), dim3(kWarps * 32), 0,
+                              stream, k, v, v_ld, positions,
+                              static_cast<std::uint8_t*>(cache.k),
+                              static_cast<std::uint8_t*>(cache.v),
+                              static_cast<__half*>(cache.k_scale),
+                              static_cast<__half*>(cache.v_scale), rows, row_slot, slot_stride));
+    } else {
+        CUDA_CHECK(pdl_launch(qsa_kv_append_bf16_kernel<true>, dim3(grid), dim3(kWarps * 32), 0,
+                              stream, k, v, v_ld, positions,
+                              static_cast<__nv_bfloat16*>(cache.k),
+                              static_cast<__nv_bfloat16*>(cache.v), rows, row_slot, slot_stride));
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
@@ -336,18 +453,50 @@ void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qk
                                 cudaStream_t stream) {
     if (tokens <= 0) return;
     if (cache.format == QsaKvFormat::K8V8) {
-        CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kv_append_k8v8_kernel,
+        CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kv_append_k8v8_kernel<false>,
                               dim3(static_cast<unsigned>(tokens * kFusedUnitsPerToken)), dim3(32),
                               0, stream, qkv, q_norm, k_norm, positions,
                               reinterpret_cast<__nv_bfloat162*>(q_out),
                               static_cast<std::uint8_t*>(cache.k),
                               static_cast<std::uint8_t*>(cache.v),
                               static_cast<__half*>(cache.k_scale),
-                              static_cast<__half*>(cache.v_scale)));
+                              static_cast<__half*>(cache.v_scale), nullptr,
+                              static_cast<std::int64_t>(0)));
         return;
     }
     qsa_qk_norm_rope(qkv, q_norm, k_norm, positions, tokens, q_out, k_scratch, stream);
     qsa_kv_append(cache, k_scratch, qkv + qsa::kValueCol, qsa::kQkvLd, positions, tokens, stream);
+}
+
+void qsa_qk_norm_rope_kv_append_batched(const QsaKvCache& cache, const __nv_bfloat16* qkv,
+                                        const float* q_norm, const float* k_norm,
+                                        const int32_t* positions, const int32_t* row_slot,
+                                        int64_t slot_stride, int32_t rows,
+                                        __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
+                                        cudaStream_t stream) {
+    require_batched("qsa_qk_norm_rope_kv_append_batched", qkv, positions, row_slot, slot_stride,
+                    rows);
+    if (q_norm == nullptr || k_norm == nullptr || q_out == nullptr) {
+        throw std::invalid_argument("qsa_qk_norm_rope_kv_append_batched: null pointer");
+    }
+    if (cache.format == QsaKvFormat::K8V8) {
+        CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kv_append_k8v8_kernel<true>,
+                              dim3(static_cast<unsigned>(rows * kFusedUnitsPerToken)), dim3(32), 0,
+                              stream, qkv, q_norm, k_norm, positions,
+                              reinterpret_cast<__nv_bfloat162*>(q_out),
+                              static_cast<std::uint8_t*>(cache.k),
+                              static_cast<std::uint8_t*>(cache.v),
+                              static_cast<__half*>(cache.k_scale),
+                              static_cast<__half*>(cache.v_scale), row_slot, slot_stride));
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (k_scratch == nullptr) {
+        throw std::invalid_argument("qsa_qk_norm_rope_kv_append_batched: null k_scratch");
+    }
+    qsa_qk_norm_rope(qkv, q_norm, k_norm, positions, rows, q_out, k_scratch, stream);
+    qsa_kv_append_batched(cache, k_scratch, qkv + qsa::kValueCol, qsa::kQkvLd, positions, row_slot,
+                          slot_stride, rows, stream);
 }
 
 }  // namespace qwengine::kernels
