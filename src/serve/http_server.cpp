@@ -85,9 +85,10 @@ void HttpServer::run_stats_reporter() {
         const auto prefill   = current.computed_prefill_tokens - previous.computed_prefill_tokens;
         const auto decode    = current.committed_decode_tokens - previous.committed_decode_tokens;
         if ((prefill != 0 || decode != 0) && seconds > 0.0) {
-            logger_->info("stats prefill {:.1f} tok/s decode {:.1f} tok/s ple-lookups {} waiting {}",
-                          prefill / seconds, decode / seconds, current.ple_lookups,
-                          current.waiting_requests);
+            logger_->info(
+                "stats prefill {:.1f} tok/s decode {:.1f} tok/s ple-lookups {} active {} waiting {}",
+                prefill / seconds, decode / seconds, current.ple_lookups, current.active_requests,
+                current.waiting_requests);
         }
         previous      = current;
         previous_time = now;
@@ -175,7 +176,7 @@ void HttpServer::register_routes() {
 
 void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) const {
     res.set_content(
-        make_models_list(options_.model_id, unix_time_now(), options_.engine.max_context),
+        make_models_list(options_.model_id, unix_time_now(), qwengine::slot_context(options_.engine)),
         "application/json");
 }
 
@@ -191,7 +192,7 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
         return;
     }
     res.set_content(
-        make_model_object(options_.model_id, unix_time_now(), options_.engine.max_context),
+        make_model_object(options_.model_id, unix_time_now(), qwengine::slot_context(options_.engine)),
         "application/json");
 }
 

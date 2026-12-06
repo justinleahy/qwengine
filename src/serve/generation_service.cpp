@@ -1,5 +1,5 @@
 // Modified for qwengine from cinference:src/serve/generation_service.cpp @ 383e5db. See NOTICE.
-// qwengine changes: no media acquisition or context-cache hints; FIFO of 1 active + max_pending.
+// qwengine changes: no media acquisition or context-cache hints; FIFO of parallel active + max_pending.
 #include "serve/generation_service.h"
 
 #include "serve/translate.h"
@@ -101,7 +101,8 @@ private:
 GenerationService::GenerationService(ServeOptions options) : options_(std::move(options)) {
     engine_           = std::make_unique<qwengine::Engine>(options_.engine);
     request_capacity_ = std::make_shared<RequestCapacity>(
-        1U + static_cast<std::size_t>(options_.engine.max_pending_requests));
+        std::size_t(std::max(1U, options_.engine.parallel)) +
+            static_cast<std::size_t>(options_.engine.max_pending_requests));
 }
 
 std::shared_ptr<RequestLifetime>

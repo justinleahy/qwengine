@@ -5,6 +5,7 @@
 // state, workspace, and the Forward composer. It runs eager prefill chunks; decode/verify graphs
 // are built on top of it by StepRunner (model/step_graph.h).
 #include "core/arena.h"
+#include "core/device.h"
 #include "core/host_memory.h"
 #include "io/ple_store.h"
 #include "kernels/linear/linear.h"
@@ -25,6 +26,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -42,6 +44,9 @@ struct RuntimeOptions {
     bool dflash_use_draft_head       = true;
     int32_t logit_rows               = 16;
     int read_threads                 = 8;
+    // Number of independent sequence slots sharing the weights/workspace; `max_context` is the
+    // per-slot context.
+    int32_t slots = 1;
 };
 
 struct PrefillHooks {
@@ -53,6 +58,23 @@ struct PrefillHooks {
     std::function<void(int32_t pos0, int32_t rows, const float* logits)> on_logits;
     // Called after every completed chunk with the new position (e.g. to take session snapshots).
     std::function<void(int32_t position)> after_chunk;
+};
+
+// Per-sequence state of one slot: model state, n-gram history, decode bookkeeping, and the
+// DFlash2 supplement tracking. Only touched while this slot is the active one.
+struct SequenceSlot {
+    std::unique_ptr<ModelState> state;
+    io::NgramHistory history{};
+    int32_t position  = 0;
+    int32_t last_rows = 0;
+    uint32_t seq      = 0;
+    // DFlash2 per-sequence supplement tracking (only used when the draft head is built).
+    std::vector<uint32_t> dflash_supp_stamp;
+    uint32_t dflash_supp_epoch = 1;
+    std::array<int32_t, kernels::kDflashMaxSupplement> dflash_supp_ids{};
+    int32_t dflash_supp_count     = 0;
+    int32_t dflash_supp_write_pos = 0;
+    bool dflash_supp_dirty        = true;
 };
 
 class ModelRuntime {
@@ -68,8 +90,8 @@ public:
     [[nodiscard]] ModelWeights& mutable_weights() noexcept { return weights_; }
     [[nodiscard]] const DFlashWeights& dflash_weights() const noexcept { return dflash_weights_; }
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
-    [[nodiscard]] ModelState& state() noexcept { return *state_; }
-    [[nodiscard]] const ModelState& state() const noexcept { return *state_; }
+    [[nodiscard]] ModelState& state() noexcept { return *cur().state; }
+    [[nodiscard]] const ModelState& state() const noexcept { return *cur().state; }
     [[nodiscard]] Workspace& ws() noexcept { return workspace_->get(); }
     [[nodiscard]] const WorkspaceBuffer& workspace_buffer() const noexcept { return *workspace_; }
     [[nodiscard]] Forward& forward() noexcept { return *forward_; }
@@ -90,14 +112,29 @@ public:
 
     // New sequence: zero all state, position 0, n-gram history at sequence start.
     void reset_sequence();
-    [[nodiscard]] int32_t position() const noexcept { return position_; }
-    [[nodiscard]] const io::NgramHistory& ngram_history() const noexcept { return history_; }
+    [[nodiscard]] int32_t position() const noexcept { return cur().position; }
+    [[nodiscard]] const io::NgramHistory& ngram_history() const noexcept { return cur().history; }
+
+    [[nodiscard]] int32_t slot_count() const noexcept { return int32_t(slots_.size()); }
+    [[nodiscard]] int32_t active_slot() const noexcept { return active_; }
+    // Makes slot i the target of every per-sequence call (state(), position(), prefill, commit,
+    // snapshots, ...). Synchronizes the main stream first when switching to a different slot.
+    // The Forward is re-pointed at the slot's ModelState and the slot's DFlash2 supplement is
+    // marked dirty (the device copy in the shared workspace belongs to whichever slot synced last).
+    void select_slot(int32_t i) {
+        if (i < 0 || i >= int32_t(slots_.size())) throw std::out_of_range("slot index");
+        if (i == active_) return;
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        active_                 = i;
+        forward_->set_state(*cur().state);
+        cur().dflash_supp_dirty = true;
+    }
 
     // Eager prefill of `tokens` at the current position (chunks of prefill_chunk). When MTP is
     // enabled, the MTP layer runs over every prompt position whose next token is known.
     void prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks = nullptr,
                  std::optional<int32_t> next_token = std::nullopt);
-    [[nodiscard]] int32_t last_rows() const noexcept { return last_rows_; }
+    [[nodiscard]] int32_t last_rows() const noexcept { return cur().last_rows; }
 
     // Next nonzero step sequence number (used by draft RNG).
     uint32_t next_seq();
@@ -120,6 +157,8 @@ public:
 private:
     void prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
                        const PrefillHooks* hooks);
+    [[nodiscard]] SequenceSlot& cur() noexcept { return slots_[std::size_t(active_)]; }
+    [[nodiscard]] const SequenceSlot& cur() const noexcept { return slots_[std::size_t(active_)]; }
 
     RuntimeOptions options_;
     ModelConfig config_;
@@ -131,26 +170,20 @@ private:
     std::unique_ptr<io::PleStore> ple_store_;
     DeviceBuffer ple_vram_;
     kernels::PleDeviceTable ple_device_table_{};
-    std::unique_ptr<ModelState> state_;
     std::unique_ptr<WorkspaceBuffer> workspace_;
     std::unique_ptr<kernels::CublasLtContext> cublas_;
     MappedHostBuffer ple_buf_;
     std::unique_ptr<PinnedHostBuffer> input_staging_;
     std::unique_ptr<Forward> forward_;
-    io::NgramHistory history_{};
-    int32_t position_  = 0;
-    int32_t last_rows_ = 0;
-    uint32_t seq_      = 0;
 
     // Host tracking for DFlash2 per-sequence supplement (only active when draft_head is built).
+    // Shared across slots: the in-draft-vocab bitmap is constant, and the pinned stage is only
+    // written under a following stream sync.
     std::vector<uint8_t> dflash_in_draft_vocab_;
-    std::vector<uint32_t> dflash_supp_stamp_;
-    uint32_t dflash_supp_epoch_ = 1;
-    std::array<int32_t, kernels::kDflashMaxSupplement> dflash_supp_ids_{};
-    int32_t dflash_supp_count_     = 0;
-    int32_t dflash_supp_write_pos_ = 0;
-    bool dflash_supp_dirty_        = true;
     std::unique_ptr<PinnedHostBuffer> dflash_supp_stage_;
+
+    std::vector<SequenceSlot> slots_;
+    int32_t active_ = 0;
 };
 
 }  // namespace qwengine::model

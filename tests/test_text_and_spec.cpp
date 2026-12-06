@@ -1,5 +1,6 @@
 // Host unit tests for Qwen4 frontend (chat template, tokenizer, reasoning/tool-call output
 // session), speculation controller widths, and CLI option parsing.
+#include "engine/scheduler.h"
 #include "engine/speculation.h"
 #include "qwengine/types.h"
 #include "serve/cli_common.h"
@@ -10,6 +11,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -55,6 +57,134 @@ void test_speculation_controller() {
     require(d.width() >= 1 && d.width() <= 8, "speculation width within 1..8");
     require(d.source == engine::SpecSource::Mtp, "expected MTP when lookup prob is low");
     std::cout << "  speculation_controller ok\n";
+}
+
+void test_scheduler() {
+    using engine::SlotCandidate;
+    // Slot sequences: `a` and `b` share a 2-token "template" prefix with every prompt below.
+    const std::int32_t a[]    = {1, 2, 3, 4, 5, 6, 7, 8};
+    const std::int32_t b[]    = {1, 2, 9, 9, 9, 9};
+    const std::int32_t snap_a[] = {3, 6};  // snapshots at positions 3 and 6
+    const std::int32_t snap_b[] = {5};
+
+    // Most reusable snapshot tokens wins, even against a less recently used slot.
+    {
+        const SlotCandidate cands[] = {
+            {0, {a, 8}, {snap_a, 2}, 100},
+            {1, {b, 6}, {snap_b, 1}, 5},
+        };
+        const std::int32_t prompt[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        require(engine::reusable_tokens(cands[0], prompt) == 6, "reuse = largest snapshot < lcp");
+        require(engine::reusable_tokens(cands[1], prompt) == 0, "2-token prefix reuses nothing");
+        require(engine::pick_slot(cands, prompt, true) == 0, "most reusable wins");
+    }
+    // The snapshot must sit strictly below the common prefix and the prompt end.
+    {
+        const SlotCandidate cand{0, {a, 8}, {snap_a, 2}, 0};
+        const std::int32_t short_prompt[] = {1, 2, 3, 4, 5, 6};  // lcp 6, prompt_len 6 -> p <= 5
+        require(engine::reusable_tokens(cand, short_prompt) == 3, "p <= min(lcp, len) - 1");
+    }
+    // Regression: a short prompt that only shares the template prefix must not take the slot
+    // holding a long cached prompt when a fresh slot is available (it would discard the cache).
+    {
+        const SlotCandidate cands[] = {
+            {0, {a, 8}, {snap_a, 2}, 1},  // long cached prompt, least recently used
+            {1, {}, {}, 2},               // empty slot
+        };
+        const std::int32_t prompt[] = {1, 2, 42};
+        // Neither reuses anything, so LRU decides; slot 0 is LRU here. With equal reuse the cache
+        // holder is only chosen by recency, never by a template-length prefix match.
+        require(engine::pick_slot(cands, prompt, true) == 0, "no reuse -> LRU");
+        const SlotCandidate fresher[] = {
+            {0, {a, 8}, {snap_a, 2}, 9},
+            {1, {}, {}, 2},
+        };
+        require(engine::pick_slot(fresher, prompt, true) == 1,
+                "template-only prefix does not steal the cached slot");
+    }
+    // No reuse anywhere: smallest last_used; ties go to the lowest index.
+    {
+        const SlotCandidate cands[] = {
+            {0, {a, 8}, {snap_a, 2}, 7},
+            {1, {b, 6}, {snap_b, 1}, 5},
+            {2, {}, {}, 3},
+        };
+        const std::int32_t prompt[] = {5, 6};
+        require(engine::pick_slot(cands, prompt, true) == 2, "least recently used wins");
+    }
+    {
+        const SlotCandidate cands[] = {
+            {1, {b, 6}, {}, 3},
+            {0, {a, 8}, {}, 3},
+        };
+        const std::int32_t prompt[] = {5, 6};
+        require(engine::pick_slot(cands, prompt, true) == 0, "LRU tie -> lowest index");
+    }
+    // allow_prefix_reuse=false ignores snapshots entirely (pure LRU).
+    {
+        const SlotCandidate cands[] = {
+            {0, {a, 8}, {snap_a, 2}, 100},
+            {1, {b, 6}, {snap_b, 1}, 5},
+        };
+        const std::int32_t prompt[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        require(engine::pick_slot(cands, prompt, false) == 1, "no prefix reuse -> LRU");
+    }
+    // Empty idle span -> nullopt.
+    {
+        const std::int32_t prompt[] = {1};
+        require(!engine::pick_slot({}, prompt, true).has_value(), "empty idle -> nullopt");
+    }
+    // FairTurnLock: no waiters after a lone acquire; 4 threads x 1000 increments -> 4000.
+    {
+        engine::FairTurnLock lock;
+        lock.acquire();
+        require(!lock.has_waiters(), "lone acquire has no waiters");
+        lock.release();
+        int counter = 0;
+        std::thread workers[4];
+        for (std::thread& t : workers) {
+            t = std::thread([&lock, &counter] {
+                for (int i = 0; i < 1000; ++i) {
+                    lock.acquire();
+                    ++counter;
+                    lock.release();
+                }
+            });
+        }
+        for (std::thread& t : workers) t.join();
+        require(counter == 4000, "FairTurnLock mutual exclusion");
+    }
+    // CLI: --parallel splits --ctx across slots.
+    {
+        EngineOptions opts;
+        const char* argv[] = {"--model-dir", "/tmp/fake", "--parallel", "4", "--ctx", "65536"};
+        int i = 0;
+        while (i < 6) {
+            std::string_view arg = argv[i++];
+            auto val = [&](const char*) { return argv[i++]; };
+            require(serve::parse_engine_flag(arg, val, opts), "parse --parallel");
+        }
+        serve::validate_engine_options(opts);
+        require(opts.parallel == 4 && slot_context(opts) == 16384, "parallel 4 x ctx 65536");
+    }
+    {
+        EngineOptions opts;
+        opts.model_dir = "/tmp/fake";
+        opts.parallel  = 4;
+        opts.max_context = 8192;
+        bool threw = false;
+        try { serve::validate_engine_options(opts); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "ctx too small per slot must fail validation");
+    }
+    {
+        EngineOptions opts;
+        opts.model_dir = "/tmp/fake";
+        opts.parallel  = 17;
+        bool threw = false;
+        try { serve::validate_engine_options(opts); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "parallel 17 must fail validation");
+    }
+    std::cout << "  scheduler ok\n";
 }
 
 void test_qwen4_frontend_if_present() {
@@ -134,6 +264,7 @@ int main() {
     std::cout << "[test_text_and_spec]\n";
     test_reasoning_effort_and_cli();
     test_speculation_controller();
+    test_scheduler();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;

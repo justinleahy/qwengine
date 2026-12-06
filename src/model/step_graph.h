@@ -39,6 +39,8 @@ class StepRunner {
 
   [[nodiscard]] bool mtp() const noexcept { return mtp_; }
   [[nodiscard]] bool dflash() const noexcept { return dflash_; }
+  // The runtime slot this runner's captured graphs were built against.
+  [[nodiscard]] int32_t slot() const noexcept { return slot_; }
 
   // Sampling parameters for the request; resets the generated-token counts (penalties).
   void set_sampling(const kernels::SamplingConfig& config);
@@ -63,6 +65,7 @@ class StepRunner {
   void warmup_graphs();
 
  private:
+  void require_slot() const;
   void enqueue_step(int32_t T, cudaStream_t s, bool draft);
   void enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool transition_done);
   void draft_tokens(int32_t rows, const int32_t* positions, int32_t overlay_len,
@@ -72,6 +75,7 @@ class StepRunner {
   StepResult finish(double seconds, bool draft);
 
   ModelRuntime& rt_;
+  int32_t slot_ = 0;  // runtime slot whose ModelState the captured graphs bake in
   bool use_graphs_;
   bool mtp_;
   bool dflash_;

@@ -82,6 +82,8 @@ struct EngineOptions {
     int device                         = 0;
     std::uint32_t max_context          = 131072;
     std::uint32_t max_pending_requests = 8;
+    // Concurrent sequence slots. max_context is split evenly across them (see slot_context()).
+    std::uint32_t parallel             = 1;
     std::uint32_t pending_timeout_ms   = 30000;
     std::uint32_t prefill_chunk        = 4096;
     KvCacheStorage kv_cache            = KvCacheStorage::K8V8;
@@ -95,6 +97,12 @@ struct EngineOptions {
     // request (drawn once at submit and reported in ResolvedSamplingParameters).
     std::optional<std::uint64_t> seed;
 };
+
+// Per-slot context: max_context / parallel rounded down to a whole 64-token page.
+[[nodiscard]] inline std::uint32_t slot_context(const EngineOptions& o) noexcept {
+    const std::uint32_t p = o.parallel == 0 ? 1U : o.parallel;
+    return o.max_context / p / 64U * 64U;
+}
 
 enum class SamplingMode : std::uint8_t {
     Thinking,
@@ -518,6 +526,7 @@ struct RuntimeStats {
     std::uint64_t snapshot_restores = 0;
     std::uint32_t waiting_requests  = 0;
     bool active_request             = false;
+    std::uint32_t active_requests   = 0;  // busy slots
 };
 
 // Engine construction failure caused by machine resources (VRAM, pinned/host RAM, files).

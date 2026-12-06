@@ -1,14 +1,17 @@
 // qwengine::Engine: public API over ModelRuntime + StepRunner + text::Frontend.
 //
-// Threading: one engine thread constructs and owns the runtime and performs every runtime call.
-// submit() enqueues into a FIFO (max_pending_requests waiting, one active); GenerationHandle::wait()
-// pumps the request's events (start, progress, timing, deltas) to the caller's OutputSink on the
-// caller thread. Cancellation (handle destruction, CancellationView, sink failure) is honoured
-// between prefill chunks and decode steps. Prompt rendering/tokenization runs on the caller thread
-// (the frontend is immutable).
+// Threading: one owner thread constructs and owns the runtime; one worker thread per sequence
+// slot (EngineOptions::parallel). A FIFO turn lock serializes all runtime use and is handed over
+// after each decode step and between prompt chunks whenever another slot is waiting. submit()
+// enqueues into a FIFO (max_pending_requests waiting, up to parallel active); dispatching picks an
+// idle slot by longest prefix reuse, then LRU. GenerationHandle::wait() pumps the request's events
+// (start, progress, timing, deltas) to the caller's OutputSink on the caller thread. Cancellation
+// (handle destruction, CancellationView, sink failure) is honoured between prefill chunks and decode
+// steps. Prompt rendering/tokenization runs on the caller thread (the frontend is immutable).
 #include "qwengine/engine.h"
 
 #include "core/model_dims.h"
+#include "engine/scheduler.h"
 #include "engine/session.h"
 #include "engine/speculation.h"
 #include "model/runtime.h"
@@ -194,29 +197,63 @@ public:
     std::condition_variable cv;
     std::deque<std::shared_ptr<RequestState>> queue;
     bool stopping  = false;
-    bool active    = false;
     bool available = false;
-    std::shared_ptr<RequestState> current;
     RuntimeStats stats;
     LoadSummary load;
     MemorySummary memory;
     std::mt19937_64 seed_rng{std::random_device{}()};
 
+    // One slot = one worker thread with its own StepRunner, speculation controller, session store
+    // and prompt-lookup model. All slots share rt_; only the turn holder may use it.
+    struct Slot {
+        std::size_t index = 0;
+        std::unique_ptr<model::StepRunner> runner;
+        std::unique_ptr<engine::SpeculationController> controller;
+        std::unique_ptr<engine::SessionStore> sessions;
+        text::PromptLookup lookup;
+        std::vector<std::int32_t> seq;
+        std::thread worker;
+        std::shared_ptr<RequestState> assigned;  // guarded by mu
+        bool busy = false;                       // guarded by mu
+        std::uint64_t last_used = 0;             // guarded by mu
+    };
+    std::vector<std::unique_ptr<Slot>> slots_;
+    engine::FairTurnLock turn_;
+    std::uint64_t use_clock_ = 0;
+
 private:
+    // Holds the turn (and selects its slot) for the lifetime of the object. Always constructed
+    // with mu unlocked: turn_ is the outer lock, mu the inner one.
+    struct TurnGuard {
+        explicit TurnGuard(Engine::Impl& impl, const Slot& slot) : impl_(impl), slot_(slot) {
+            try {
+                impl_.turn_.acquire();
+                impl_.rt_->select_slot(static_cast<std::int32_t>(slot_.index));
+            } catch (...) {
+                impl_.turn_.release();
+                throw;
+            }
+        }
+        ~TurnGuard() { impl_.turn_.release(); }
+        TurnGuard(const TurnGuard&)            = delete;
+        TurnGuard& operator=(const TurnGuard&) = delete;
+
+        Engine::Impl& impl_;
+        const Slot& slot_;
+    };
+
     void run(std::promise<void>* ready);
     void start_runtime();
-    void process(RequestState& request);
-    void publish_stats();
+    void slot_loop(Slot& slot);
+    void dispatch_locked();  // caller holds mu; never touches turn_
+    void yield_turn(Slot& slot);
+    void process(Slot& slot, RequestState& request);
+    void publish_stats();  // caller holds the turn
 
     std::thread worker_;
 
-    // Engine-thread state.
+    // Shared across slots (only the turn holder touches rt_).
     std::unique_ptr<model::ModelRuntime> rt_;
-    std::unique_ptr<model::StepRunner> runner_;
-    std::unique_ptr<engine::SpeculationController> controller_;
-    std::unique_ptr<engine::SessionStore> sessions_;
-    text::PromptLookup lookup_;
-    std::vector<std::int32_t> seq_;
     RuntimeStats local_;
 };
 
@@ -232,10 +269,17 @@ Engine::Impl::Impl(EngineOptions engine_options)
                             (kernels::kQsaKvPageTokens - 1))) {
               throw std::invalid_argument("max_context exceeds the page-aligned position range");
           }
+          if (options.parallel == 0 || options.parallel > 16) {
+              throw std::invalid_argument("parallel must be in [1, 16]");
+          }
+          if (slot_context(options) < 4096) {
+              throw std::invalid_argument("per-slot context max_context / parallel is smaller than "
+                                          "4096");
+          }
           try {
               return text::Frontend::load(
                   resolve_tokenizer_dir(options.model_dir),
-                  text::FrontendOptions{options.chat_template_path, options.max_context});
+                  text::FrontendOptions{options.chat_template_path, slot_context(options)});
           } catch (const std::exception& error) {
               throw StartupError(std::string("cannot load the model tokenizer: ") + error.what());
           }
@@ -255,9 +299,12 @@ Engine::Impl::~Impl() {
     {
         std::lock_guard lock(mu);
         stopping = true;
-        if (current) current->cancelled.store(true);
+        for (auto& slot : slots_) {
+            if (slot->assigned) slot->assigned->cancelled.store(true);
+        }
     }
     cv.notify_all();
+    // The owner thread joins the slot workers; its join releases everything else.
     if (worker_.joinable()) worker_.join();
 }
 
@@ -271,6 +318,36 @@ void Engine::Impl::enqueue(const std::shared_ptr<RequestState>& request) {
             throw RequestError(RequestErrorKind::Overloaded, "inference request queue is full");
         }
         queue.push_back(request);
+        dispatch_locked();
+    }
+    cv.notify_all();
+}
+
+// Caller holds mu. Assigns as many queued requests as there are idle slots, best slot first.
+// Never touches turn_ (lock order: turn_ outer, mu inner).
+void Engine::Impl::dispatch_locked() {
+    while (!queue.empty()) {
+        // Idle slots' seq and sessions are not touched by their workers, so reading them under mu
+        // is safe.
+        std::vector<std::vector<std::int32_t>> snapshots;
+        snapshots.reserve(slots_.size());
+        std::vector<engine::SlotCandidate> idle;
+        for (const auto& s : slots_) {
+            if (s->busy) continue;
+            snapshots.push_back(s->sessions->positions());
+            idle.push_back(
+                engine::SlotCandidate{s->index, s->seq, snapshots.back(), s->last_used});
+        }
+        if (idle.empty()) return;
+        const auto& rq = queue.front();
+        const auto pick = engine::pick_slot(idle, rq->prompt.token_ids,
+                                            rq->prompt.allow_prefix_reuse &&
+                                                rq->options.execution.allow_prefix_reuse);
+        if (!pick) return;
+        Slot& s = *slots_[*pick];
+        s.assigned = std::move(queue.front());
+        queue.pop_front();
+        s.busy = true;
     }
     cv.notify_all();
 }
@@ -300,7 +377,8 @@ void Engine::Impl::start_runtime() {
     ro.model_dir             = options.model_dir;
     ro.dflash_dir            = dflash ? dflash_dir : std::filesystem::path{};
     ro.dflash_use_draft_head = options.dflash_use_draft_head;
-    ro.max_context           = static_cast<std::int32_t>(options.max_context);
+    ro.max_context           = static_cast<std::int32_t>(slot_context(options));
+    ro.slots                 = static_cast<std::int32_t>(options.parallel);
     ro.prefill_chunk         = static_cast<std::int32_t>(options.prefill_chunk);
     switch (options.kv_cache) {
     case KvCacheStorage::K8V8:
@@ -317,10 +395,8 @@ void Engine::Impl::start_runtime() {
     ro.mtp          = mtp;
     ro.read_threads = options.read_threads;
 
-    rt_     = std::make_unique<model::ModelRuntime>(ro);
-    runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
-                                                  /*logit_diagnostics=*/false, dflash);
-    runner_->warmup_graphs();
+    rt_ = std::make_unique<model::ModelRuntime>(ro);
+
     const int source_cap = dflash ? engine::SpeculationController::kMaxDflashDrafts
                                   : engine::SpeculationController::kMaxMtpDrafts;
     const int max_mtp = options.speculative.max_mtp_drafts == 0
@@ -333,9 +409,26 @@ void Engine::Impl::start_runtime() {
                              : static_cast<int>(std::min<std::uint32_t>(
                                    options.speculative.max_lookup_drafts,
                                    engine::SpeculationController::kMaxLookupDrafts));
-    controller_ = std::make_unique<engine::SpeculationController>(
-        to_mode(options.speculative.backend), max_mtp, max_look);
-    sessions_ = std::make_unique<engine::SessionStore>(options.snapshots);
+    // Every slot gets the full snapshot count: a long prompt needs its 4096-token checkpoints to
+    // survive the prompt-end and generation-end snapshots, or a repeated prompt reuses nothing.
+    // Pinned buffers are allocated lazily, so idle slots cost nothing.
+    const std::uint32_t slot_snapshots = options.snapshots;
+
+    slots_.reserve(options.parallel);
+    for (std::uint32_t i = 0; i < options.parallel; ++i) {
+        auto slot            = std::make_unique<Slot>();
+        slot->index          = i;
+        rt_->select_slot(static_cast<std::int32_t>(i));
+        slot->runner         = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph,
+                                                                  mtp, /*logit_diagnostics=*/false,
+                                                                  dflash);
+        slot->runner->warmup_graphs();
+        slot->controller     = std::make_unique<engine::SpeculationController>(
+            to_mode(options.speculative.backend), max_mtp, max_look);
+        slot->sessions       = std::make_unique<engine::SessionStore>(slot_snapshots);
+        slots_.push_back(std::move(slot));
+    }
+    rt_->select_slot(0);
 
     const auto& ws = rt_->weights().stats();
     std::lock_guard lock(mu);
@@ -347,19 +440,23 @@ void Engine::Impl::start_runtime() {
     load.host_to_device_bytes = ws.h2d_bytes;
 
     memory.device               = options.device;
-    memory.max_context          = options.max_context;
+    memory.max_context          = slot_context(options);
     memory.kv_cache             = options.kv_cache;
     memory.device_total_bytes   = total;
     memory.device_free_at_start = free_before;
     memory.dense_weight_bytes   =
         rt_->weights().dense_vram_bytes() + rt_->dflash_weights().vram_bytes() + rt_->ple_vram_bytes();
     memory.expert_weight_bytes  = rt_->weights().experts_vram_bytes();
-    memory.state_bytes          = rt_->state().bytes();
+    memory.state_bytes          = rt_->state().bytes() * options.parallel;
     memory.workspace_bytes      = rt_->workspace_buffer().bytes();
     memory.host_embed_bytes     = rt_->weights().host_bytes();
     memory.ple_table_bytes      = rt_->ple_store().table_bytes();
     memory.host_pinned_bytes    = rt_->host_pinned_bytes();
-    memory.snapshot_slots       = options.snapshots;
+    {
+        std::uint32_t snapshot_slots = 0;
+        for (const auto& s : slots_) snapshot_slots += s->sessions->slots();
+        memory.snapshot_slots = snapshot_slots;
+    }
     available                   = true;
 }
 
@@ -367,33 +464,22 @@ void Engine::Impl::run(std::promise<void>* ready) {
     try {
         start_runtime();
     } catch (...) {
-        runner_.reset();
+        slots_.clear();
         rt_.reset();
         ready->set_exception(std::current_exception());
         return;
     }
+    for (auto& slot : slots_) {
+        slot->worker = std::thread([this, s = slot.get()] { slot_loop(*s); });
+    }
     ready->set_value();
 
-    for (;;) {
-        std::shared_ptr<RequestState> request;
-        {
-            std::unique_lock lock(mu);
-            cv.wait(lock, [this] { return stopping || !queue.empty(); });
-            if (stopping) break;
-            request = std::move(queue.front());
-            queue.pop_front();
-            active  = true;
-            current = request;
-        }
-        try {
-            process(*request);
-        } catch (...) {
-            request->fail(std::current_exception());
-        }
-        publish_stats();
-        std::lock_guard lock(mu);
-        active = false;
-        current.reset();
+    {
+        std::unique_lock lock(mu);
+        cv.wait(lock, [this] { return stopping; });
+    }
+    for (auto& slot : slots_) {
+        if (slot->worker.joinable()) slot->worker.join();
     }
 
     std::deque<std::shared_ptr<RequestState>> abandoned;
@@ -406,8 +492,58 @@ void Engine::Impl::run(std::promise<void>* ready) {
         request->fail(std::make_exception_ptr(
             RequestError(RequestErrorKind::Unavailable, "engine is shutting down")));
     }
-    runner_.reset();
+    slots_.clear();
     rt_.reset();
+}
+
+// One slot worker. The runtime is touched only inside TurnGuard; mu is never held across a turn.
+void Engine::Impl::slot_loop(Slot& slot) {
+    cudaSetDevice(options.device);
+    for (;;) {
+        std::shared_ptr<RequestState> request;
+        {
+            std::unique_lock lock(mu);
+            cv.wait(lock, [&] { return stopping || slot.assigned != nullptr; });
+            if (stopping) {
+                // Anything still queued is failed by the owner thread; an assigned-but-unstarted
+                // request must be failed here because the owner will not see it.
+                if (slot.assigned) {
+                    auto r = std::move(slot.assigned);
+                    lock.unlock();
+                    r->fail(std::make_exception_ptr(
+                        RequestError(RequestErrorKind::Unavailable, "engine is shutting down")));
+                }
+                break;
+            }
+            request = slot.assigned;
+        }
+        {
+            TurnGuard guard(*this, slot);
+            try {
+                process(slot, *request);
+            } catch (...) {
+                request->fail(std::current_exception());
+            }
+            publish_stats();
+        }
+        {
+            std::lock_guard lock(mu);
+            slot.assigned.reset();
+            slot.busy      = false;
+            slot.last_used = ++use_clock_;
+            if (!stopping) dispatch_locked();
+        }
+        cv.notify_all();
+    }
+}
+
+// Gives up the turn and takes the next one (FIFO), re-selecting this slot. Called between decode
+// steps and between prompt chunks, only when another slot is waiting.
+void Engine::Impl::yield_turn(Slot& slot) {
+    if (!turn_.has_waiters()) return;
+    turn_.release();
+    turn_.acquire();
+    rt_->select_slot(static_cast<std::int32_t>(slot.index));
 }
 
 void Engine::Impl::publish_stats() {
@@ -426,11 +562,17 @@ void Engine::Impl::publish_stats() {
     stats                       = local_;
     stats.waiting_requests      = waiting;
     stats.active_request        = is_active;
-    memory.snapshot_occupied    = sessions_->occupied();
-    memory.host_pinned_bytes    = rt_->host_pinned_bytes() + sessions_->pinned_bytes();
+    std::uint32_t occupied      = 0;
+    std::size_t pinned          = 0;
+    for (const auto& s : slots_) {
+        occupied += s->sessions->occupied();
+        pinned += s->sessions->pinned_bytes();
+    }
+    memory.snapshot_occupied    = occupied;
+    memory.host_pinned_bytes    = rt_->host_pinned_bytes() + pinned;
 }
 
-void Engine::Impl::process(RequestState& rq) {
+void Engine::Impl::process(Slot& slot, RequestState& rq) {
     const auto t_begin = Clock::now();
     GenerationResult result;
     result.prompt                     = rq.summary;
@@ -479,31 +621,31 @@ void Engine::Impl::process(RequestState& rq) {
     sampling.presence_penalty  = rq.sampling.presence_penalty;
     sampling.frequency_penalty = rq.sampling.frequency_penalty;
     sampling.seed              = rq.sampling.seed;
-    runner_->set_sampling(sampling);
+    slot.runner->set_sampling(sampling);
 
     // Session reuse.
     std::int32_t reused = 0;
     try {
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
-            const std::size_t lcp = engine::common_prefix(seq_, prompt);
-            reused                = sessions_->restore_best(*rt_, lcp, prompt.size());
+            const std::size_t lcp = engine::common_prefix(slot.seq, prompt);
+            reused                = slot.sessions->restore_best(*rt_, lcp, prompt.size());
         }
         if (reused == 0) {
             rt_->reset_sequence();
-            sessions_->clear();
+            slot.sessions->clear();
         } else {
             ++local_.snapshot_restores;
-            sessions_->drop_above(reused);
+            slot.sessions->drop_above(reused);
             rt_->reset_dflash_supplement(
                 std::span<const std::int32_t>(prompt).subspan(0, std::size_t(reused)));
             spdlog::info("reused {} tokens", reused);
         }
     } catch (...) {
-        seq_.clear();
-        sessions_->clear();
+        slot.seq.clear();
+        slot.sessions->clear();
         throw;
     }
-    seq_.assign(prompt.begin(), prompt.end());
+    slot.seq.assign(prompt.begin(), prompt.end());
     result.reused_prompt_tokens = static_cast<std::uint32_t>(reused);
     ++local_.requests;
     local_.reused_prompt_tokens += static_cast<std::uint64_t>(reused);
@@ -567,17 +709,20 @@ void Engine::Impl::process(RequestState& rq) {
         model::PrefillHooks hooks;
         hooks.after_chunk = [&](std::int32_t position) {
             if (position < n && position % engine::kSnapshotInterval == 0) {
-                sessions_->take(*rt_);
+                slot.sessions->take(*rt_);
             }
             push_progress(position);
             if (rq.cancelled.load() && position < n) throw PrefillCancelled{position};
+            // Never after the final chunk: first_token reads logits the shared workspace holds only
+            // until another slot runs.
+            if (position < n) yield_turn(slot);
         };
         try {
             rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(reused)),
                          &hooks);
         } catch (const PrefillCancelled& cancelled) {
-            seq_.resize(std::size_t(cancelled.position) + 1);
-            sessions_->drop_above(cancelled.position);
+            slot.seq.resize(std::size_t(cancelled.position) + 1);
+            slot.sessions->drop_above(cancelled.position);
             local_.computed_prefill_tokens += std::uint64_t(cancelled.position - reused);
             result.finish_reason           = FinishReason::Cancelled;
             result.timings.prefill_seconds = seconds_between(t_prefill, Clock::now());
@@ -587,9 +732,9 @@ void Engine::Impl::process(RequestState& rq) {
             return;
         }
         local_.computed_prefill_tokens += std::uint64_t(n - reused);
-        sessions_->take(*rt_);  // prompt end
+        slot.sessions->take(*rt_);  // prompt end
 
-        model::StepResult step         = runner_->first_token(n);
+        model::StepResult step         = slot.runner->first_token(n);
         t_first                        = Clock::now();
         result.timings.prefill_seconds = seconds_between(t_prefill, t_first);
         result.timings.prompt_wall_seconds = seconds_between(t_begin, t_first);
@@ -598,7 +743,7 @@ void Engine::Impl::process(RequestState& rq) {
         local_.prefill_seconds += result.timings.prefill_seconds;
 
         TokenId anchor = step.licensed[0];
-        seq_.push_back(anchor);
+        slot.seq.push_back(anchor);
         std::array<std::int32_t, model::kStepMaxTokens> mtp_drafts{};
         std::copy(std::begin(step.mtp_drafts), std::end(step.mtp_drafts), mtp_drafts.begin());
         int mtp_available = step.mtp_count;
@@ -614,11 +759,12 @@ void Engine::Impl::process(RequestState& rq) {
         } timed;
         const auto record_timed = [&] {
             if (timed.width > 0) {
-                controller_->record_step(timed.width, timed.seconds, 0.0);
+                slot.controller->record_step(timed.width, timed.seconds, 0.0);
             }
             timed.width = 0;
         };
         while (!decision.finished()) {
+            yield_turn(slot);
             if (decision.continuation == text::ContinuationAction::ApplyTargetControl) {
                 record_timed();
                 const auto control_span = session.pending_control_tokens();
@@ -627,11 +773,11 @@ void Engine::Impl::process(RequestState& rq) {
                 forced.insert(forced.end(), control.begin(), control.end() - 1);
                 for (const TokenId token : forced) {
                     if (rt_->position() + 1 > capacity) break;
-                    const model::StepResult r = runner_->step(token, {});
+                    const model::StepResult r = slot.runner->step(token, {});
                     ++local_.decode_steps;
-                    controller_->record_step(1, r.seconds, 0.0);
+                    slot.controller->record_step(1, r.seconds, 0.0);
                 }
-                seq_.insert(seq_.end(), control.begin(), control.end());
+                slot.seq.insert(slot.seq.end(), control.begin(), control.end());
                 const auto remaining = static_cast<std::uint32_t>(effective - generated.size());
                 decision             = session.preview_control(control, remaining);
                 publish(session.commit_preview());
@@ -662,12 +808,12 @@ void Engine::Impl::process(RequestState& rq) {
             int look_n   = 0;
             float look_p = 0.0F;
             if (lookup_enabled && kmax > 0) {
-                look_n = static_cast<int>(lookup_.propose(
-                    seq_, std::span<TokenId>(look.data(), std::size_t(kmax))));
-                if (look_n > 0) look_p = std::exp(lookup_.log_probability());
+                look_n = static_cast<int>(slot.lookup.propose(
+                    slot.seq, std::span<TokenId>(look.data(), std::size_t(kmax))));
+                if (look_n > 0) look_p = std::exp(slot.lookup.log_probability());
             }
             const engine::SpecDecision choice =
-                controller_->decide(std::min(mtp_available, kmax), look_n, look_p);
+                slot.controller->decide(std::min(mtp_available, kmax), look_n, look_p);
             record_timed();
             std::span<const std::int32_t> drafts;
             if (choice.source == engine::SpecSource::Mtp) {
@@ -677,16 +823,16 @@ void Engine::Impl::process(RequestState& rq) {
             }
 
             const model::StepResult r =
-                runner_->step(anchor, drafts, choice.source == engine::SpecSource::Mtp);
+                slot.runner->step(anchor, drafts, choice.source == engine::SpecSource::Mtp);
             const int width = 1 + choice.k;
             ++local_.decode_steps;
             local_.committed_decode_tokens += static_cast<std::uint64_t>(r.count);
             timed = {width, r.seconds};
-            if (look_n > 0) lookup_.observe(r.tokens());
+            if (look_n > 0) slot.lookup.observe(r.tokens());
             ++result.speculative.rounds;
             switch (choice.source) {
             case engine::SpecSource::Mtp:
-                controller_->record_mtp_outcome(choice.k, r.accepted);
+                slot.controller->record_mtp_outcome(choice.k, r.accepted);
                 ++result.speculative.mtp_rounds;
                 result.speculative.mtp_drafted += std::uint64_t(choice.k);
                 result.speculative.mtp_accepted += std::uint64_t(r.accepted);
@@ -695,7 +841,7 @@ void Engine::Impl::process(RequestState& rq) {
                 local_.mtp_accepted_tokens += std::uint64_t(r.accepted);
                 break;
             case engine::SpecSource::Lookup:
-                controller_->record_lookup_outcome(0, choice.k, r.accepted);
+                slot.controller->record_lookup_outcome(0, choice.k, r.accepted);
                 ++result.speculative.lookup_rounds;
                 result.speculative.lookup_drafted += std::uint64_t(choice.k);
                 result.speculative.lookup_accepted += std::uint64_t(r.accepted);
@@ -704,7 +850,7 @@ void Engine::Impl::process(RequestState& rq) {
                 local_.lookup_accepted_tokens += std::uint64_t(r.accepted);
                 break;
             case engine::SpecSource::None:
-                controller_->record_plain_round();
+                slot.controller->record_plain_round();
                 ++result.speculative.plain_steps;
                 break;
             }
@@ -715,7 +861,7 @@ void Engine::Impl::process(RequestState& rq) {
             }
 
             const auto licensed = r.tokens();
-            seq_.insert(seq_.end(), licensed.begin(), licensed.end());
+            slot.seq.insert(slot.seq.end(), licensed.begin(), licensed.end());
             anchor = licensed.back();
             std::copy(std::begin(r.mtp_drafts), std::end(r.mtp_drafts), mtp_drafts.begin());
             mtp_available = r.mtp_count;
@@ -727,10 +873,10 @@ void Engine::Impl::process(RequestState& rq) {
         result.timings.decode_seconds          = seconds_between(t_decode, t_end);
         result.timings.generation_wall_seconds = seconds_between(t_first, t_end);
         local_.decode_seconds += result.timings.decode_seconds;
-        sessions_->take(*rt_);  // generation end
+        slot.sessions->take(*rt_);  // generation end
     } catch (...) {
-        seq_.clear();
-        sessions_->clear();
+        slot.seq.clear();
+        slot.sessions->clear();
         throw;
     }
 
@@ -934,7 +1080,12 @@ RuntimeStats Engine::runtime_stats() const {
     std::lock_guard lock(impl_->mu);
     RuntimeStats stats     = impl_->stats;
     stats.waiting_requests = static_cast<std::uint32_t>(impl_->queue.size());
-    stats.active_request   = impl_->active;
+    std::uint32_t active   = 0;
+    for (const auto& slot : impl_->slots_) {
+        if (slot->busy) ++active;
+    }
+    stats.active_requests = active;
+    stats.active_request  = active > 0;
     return stats;
 }
 

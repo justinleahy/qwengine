@@ -84,7 +84,7 @@ public:
                                              const PreparationControl& control = {}) const;
     [[nodiscard]] ModelSamplingDefaults sampling_defaults() const;
 
-    // Enqueues synchronously into the FIFO (one active request). Destroying an unconsumed handle
+    // Enqueues synchronously into the FIFO (up to EngineOptions::parallel active requests). Destroying an unconsumed handle
     // cancels its request. Streaming mode requires a non-null sink in wait() and publishes one
     // GenerationStart before output deltas; Aggregate mode requires a null sink.
     [[nodiscard]] GenerationHandle

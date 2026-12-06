@@ -72,6 +72,13 @@ public:
         return static_cast<std::uint32_t>(entries_.size());
     }
     [[nodiscard]] std::optional<std::int32_t> newest_position() const noexcept;
+    // Positions of the stored snapshots (unordered), for slot selection.
+    [[nodiscard]] std::vector<std::int32_t> positions() const {
+        std::vector<std::int32_t> out;
+        out.reserve(entries_.size());
+        for (const Entry& e : entries_) out.push_back(e.position);
+        return out;
+    }
     [[nodiscard]] std::size_t pinned_bytes() const noexcept;
 
 private:
